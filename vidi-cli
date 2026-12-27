@@ -39,9 +39,10 @@ CONFIG="$VIDI_HOME/config.env"
 OLD_CONFIG="$HOME/.vidicli/config.env"   # pre-relocation face; migrated on boot
 CLI_BIN="$HOME/.local/bin/vidi"      # bootstrap install target (PATH face)
 PATH_LOG="$VIDI_HOME/path-changes.log"   # PATH auto-add trace (reversible)
-BOOTSTRAP_URL=""                          # published one-liner URL — pending the
-                                          # owner's release-window call; pass
-                                          # --from <path> for local installs
+BOOTSTRAP_URL="https://raw.githubusercontent.com/vidichain/vidi-cli/main/vidi-cli"
+                                          # the one-liner source of truth (the
+                                          # sibling vidi-cli.sha256 in the same
+                                          # commit is the verification manifest)
 MINE_STOP="$VIDI_HOME/mine-stop"
 MINE_LOG="$VIDI_HOME/mine.log"
 MINE_PID="$VIDI_HOME/mine.pid"
