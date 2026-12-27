@@ -123,31 +123,52 @@ usage() {
 cat <<'EOF'
 vidi — one-line VIDI miner setup
 
-usage: vidi <verb> [args]
+usage: vidi <group|verb> [args]
 
-  install [--release TAG] [--dest DIR]     download + verify + smoke-test the miner release
-  fetch   [--dest DIR] [--fresh] [--verify-only] [--from-dir DIR] [--fixtures]
+Miner:
+  vidi miner install [--release TAG] [--dest DIR]
+                                           download + verify + smoke-test the miner release
+  vidi miner fetch [--dest DIR] [--fresh] [--verify-only] [--from-dir DIR] [--fixtures]
                                            download + verify the weight pack (resumable)
-  wallet init [--out KEYFILE]              create a miner/wallet key, print its address
-  mine    [--backend cuda|wgsl|auto] [--foreground]
-                                           start mining from the saved config
-  stop                                     graceful stop (stop file + VRAM check)
-  pool    join <vidi1-address> [--pool HOST:PORT]
+  vidi miner start [--solo]               start mining — auto-detects GPU/backend/tier,
+                                           zero flags (default solo: coinbase pays own
+                                           address; pool optional — after `miner pool
+                                           join` it runs pooled, or `--solo` forces solo;
+                                           pack missing -> run miner fetch first)
+  vidi miner mine [--backend cuda|wgsl|auto] [--foreground] [--env K=V] [--pack-dir DIR] [--solo]
+                                           start mining with explicit config (advanced)
+  vidi miner stop                         graceful stop (stop file + VRAM check)
+  vidi miner pool join <vidi1-address> [--pool HOST:PORT]
                                            configure pool mining and probe the pool
-  upgrade [--check] [--rollback COMPONENT] [--resume] [cli|mine|wallet|pack|mcp]
-                                           update installed components (same
-                                           pinned release faces; .bak rollback)
-  chain   <tool> [key=value ...]           query the chain (read-only MCP faces)
-  bootstrap [--from URL|PATH] [--add-path] install vidi itself (the
-                                           `curl -fsSL <url>/vidi-cli | bash` face)
-  uninstall [--purge] [--yes]              remove the CLI + config (data kept
-                                           without --purge; purge asks to confirm)
-  status                                   show saved config and miner state
-  version                                  print version
-  help                                     this text
 
-chain tools: chain_tip miner_count escrow_summary verify_committee
-             supply_snapshot chain_activity mining_guide
+Wallet:
+  vidi wallet init [--out KEYFILE] [--passphrase-stdin|--passphrase-env VAR|--passphrase-file P]
+                                           create a miner/wallet key (passphrase = VDK2
+                                           encrypted keystore), print its address
+
+Chain:
+  vidi chain                              one-screen chain overview (tip/miners/supply/
+                                           committee/escrow/activity)
+  vidi chain <tool> [key=value ...]       query one read-only face
+
+  chain tools: chain_tip miner_count escrow_summary verify_committee
+               supply_snapshot chain_activity mining_guide
+
+Tool:
+  vidi bootstrap [--from URL|PATH] [--add-path]
+                                           install vidi itself (the
+                                           `curl -fsSL <url>/vidi-cli | bash` face)
+  vidi upgrade [--check] [--rollback COMPONENT] [--resume] [cli|mine|wallet|pack|mcp]
+                                           update installed components (same pinned
+                                           release faces; .bak rollback)
+  vidi uninstall [--purge] [--yes]        remove the CLI + config (data kept without
+                                           --purge; purge asks to confirm)
+  vidi status                             show saved config and miner state
+  vidi version / vidi help                version / this text
+
+Deprecated flat aliases (still working, prefer the grouped forms):
+  install -> miner install    fetch -> miner fetch    mine -> miner start
+  stop    -> miner stop       pool  -> miner pool
 
 Environment (all optional): VIDI_HOME (state dir, default ~/.vidi),
 VIDI_RELEASE, VIDI_NODE_RPC, VIDI_NODE_PIN, VIDI_POOL, VIDI_CLI_MINE_EXE,
@@ -430,7 +451,7 @@ cmd_wallet() {
 # =================================================================== mine ===
 # mine [--backend B] [--foreground] — launch the miner from the saved config.
 cmd_mine() {
-  local backend="" foreground=0 pack_override="" u4_override=""
+  local backend="" foreground=0 pack_override="" u4_override="" solo=0
   local extra_envs=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -439,6 +460,7 @@ cmd_mine() {
       --env) extra_envs+=("$2"); shift 2 ;;   # extra KEY=VALUE, e.g. VRAM knobs
       --pack-dir) pack_override="$2"; shift 2 ;;
       --u4-dir) u4_override="$2"; shift 2 ;;
+      --solo) solo=1; shift ;;                # ignore any configured pool this run
       *) die "mine: unknown argument: $1 (see --help)" ;;
     esac
   done
@@ -463,7 +485,11 @@ cmd_mine() {
   fi
   local pool_addr="$(cfg POOL_ADDR "")" pool_wallet="$(cfg POOL_WALLET "")"
   if [ -n "$pool_addr" ] && [ -z "$pool_wallet" ]; then
-    die "pool addr is set but no settlement wallet — run: vidi pool join <vidi1-address>"
+    die "pool addr is set but no settlement wallet — run: vidi miner pool join <vidi1-address>"
+  fi
+  if [ "$solo" = 1 ] && [ -n "$pool_addr" ]; then
+    say "mine: --solo — ignoring the configured pool ($pool_addr), coinbase pays own address"
+    pool_addr=""; pool_wallet=""
   fi
 
   mkdir -p "$VIDI_HOME"
@@ -1084,6 +1110,95 @@ cmd_upgrade_rollback() {
   esac
 }
 
+# ==================================================== miner start (auto) ===
+# miner start — zero-flag launch: probe the GPU, pick the backend and the
+# VRAM knobs from measured tiers, refuse loudly with a hint when the pack
+# is missing. Explicit flags (--backend/--env/...) remain advanced overrides.
+cmd_mine_start() {
+  local backend="" gpu_mib="" force_solo=0
+  # --solo: explicit solo face (the default IS solo unless a pool was
+  # configured via `miner pool join` or VIDI_POOL); the flag also clears a
+  # configured pool for this run, for scripted certainty.
+  local args_pre=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --solo) force_solo=1; shift ;;
+      *) args_pre+=("$1"); shift ;;
+    esac
+  done
+  set -- "${args_pre[@]}"
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    gpu_mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)"
+    [ -n "$gpu_mib" ] || gpu_mib=""
+  fi
+  local extra=()
+  if [ -n "$gpu_mib" ]; then
+    backend="cuda"
+    if [ "$gpu_mib" -ge 20000 ] 2>/dev/null; then
+      say "miner start: GPU detected (${gpu_mib}MiB) — backend cuda, reference path (no streaming knobs)"
+    elif [ "$gpu_mib" -ge 7000 ] 2>/dev/null; then
+      extra=("VRAM_LAYER_STREAM=1")
+      say "miner start: GPU detected (${gpu_mib}MiB) — backend cuda + VRAM_LAYER_STREAM=1 (8G-class tier)"
+    else
+      extra=("VRAM_LAYER_STREAM=1" "VRAM_LAYER_HOST=pread")
+      say "miner start: GPU detected (${gpu_mib}MiB) — backend cuda + streaming + host pread (4G-class tier)"
+    fi
+  else
+    backend="wgsl"
+    say "miner start: no NVIDIA GPU detected — backend wgsl (reference path, 12G-class VRAM)"
+  fi
+  # Pack face: a loud hint beats a cold exit-1. Honor --pack-dir override.
+  local pack="$(cfg PACK_DIR "")" i=1 tok
+  while [ "$i" -le $# ]; do
+    eval "tok=\${$i}"
+    if [ "$tok" = "--pack-dir" ]; then
+      eval "pack=\${$((i + 1))}"
+      break
+    fi
+    i=$((i + 1))
+  done
+  if [ -z "$pack" ] || [ ! -d "$pack" ]; then
+    die "no weight pack configured — run: vidi miner fetch first"
+  fi
+  # Explicit user flags win over the auto detection (advanced overrides).
+  local user_backend=0 user_env=0 a
+  for a in "$@"; do
+    case "$a" in --backend) user_backend=1 ;; --env) user_env=1 ;; esac
+  done
+  [ "$user_backend" = 1 ] && say "miner start: --backend override given — auto detection skipped for the backend"
+  [ "$user_env" = 1 ] && say "miner start: --env override given — auto tier knobs skipped"
+  local args=()
+  [ "$user_backend" = 0 ] && args+=(--backend "$backend")
+  local e
+  if [ "$user_env" = 0 ]; then
+    for e in "${extra[@]:-}"; do [ -n "$e" ] && args+=(--env "$e"); done
+  fi
+  say "miner start: launching"
+  if [ "$force_solo" = 1 ]; then
+    # strip the pool face for THIS run: solo mode, coinbase pays own address
+    cmd_mine --solo "${args[@]}" "$@"
+  else
+    cmd_mine "${args[@]}" "$@"
+  fi
+}
+
+# ==================================================== chain overview =======
+# chain (no tool) — the chain-condition overview: one screen aggregating
+# the six read-only faces, then a pointer to the detail verbs.
+cmd_chain_overview() {
+  need py
+  local mcp="${VIDI_CLI_MCP_BIN:-$(command -v vidi-mcp || true)}"
+  [ -n "$mcp" ] || die "vidi-mcp binary not found (set VIDI_CLI_MCP_BIN or add vidi-mcp to PATH)"
+  say "chain overview (detail: vidi chain <tool>)"
+  local t
+  for t in chain_tip miner_count supply_snapshot verify_committee escrow_summary chain_activity; do
+    local out
+    out="$(cmd_chain "$t" 2>&1 | head -3)" || true
+    say "[$t]"
+    printf '%s\n' "$out" | sed 's/^/  /'
+  done
+}
+
 # =================================================================== main ===
 migrate_old_config
 # The piped one-liner (`curl -fsSL <url>/vidi-cli | bash`) runs with no args
@@ -1092,13 +1207,32 @@ if [ $# -eq 0 ] && [ ! -t 0 ]; then
   cmd_bootstrap
 else
   case "${1:-help}" in
-    install)   shift; cmd_install "$@" ;;
-    fetch)     shift; cmd_fetch "$@" ;;
-    wallet)    shift; cmd_wallet "$@" ;;
-    mine)      shift; cmd_mine "$@" ;;
-    stop)      shift; cmd_stop "$@" ;;
-    pool)      shift; cmd_pool "$@" ;;
-    chain)     shift; cmd_chain "$@" ;;
+    # ---- Miner scene (the group face; flat legacy verbs alias below) ----
+    miner)
+      shift
+      case "${1:-help}" in
+        install) shift; cmd_install "$@" ;;
+        fetch)   shift; cmd_fetch "$@" ;;
+        start)   shift; cmd_mine_start "$@" ;;
+        mine)    shift; cmd_mine "$@" ;;          # advanced: explicit config
+        stop)    shift; cmd_stop "$@" ;;
+        pool)    shift; cmd_pool "$@" ;;
+        help|-h|--help|"") usage ;;
+        *) usage >&2; die "unknown miner verb: ${1:-<none>} (install|fetch|start|mine|stop|pool)" ;;
+      esac
+      ;;
+    # ---- legacy flat aliases (kept working; deprecated in help) ---------
+    install) warn "legacy alias — prefer: vidi miner install";  shift; cmd_install "$@" ;;
+    fetch)   warn "legacy alias — prefer: vidi miner fetch";    shift; cmd_fetch "$@" ;;
+    mine)    warn "legacy alias — prefer: vidi miner start";    shift; cmd_mine "$@" ;;
+    stop)    warn "legacy alias — prefer: vidi miner stop";     shift; cmd_stop "$@" ;;
+    pool)    warn "legacy alias — prefer: vidi miner pool join <address>"; shift; cmd_pool "$@" ;;
+    # ---- Wallet scene ----------------------------------------------------
+    wallet)  shift; cmd_wallet "$@" ;;
+    # ---- Chain scene -----------------------------------------------------
+    chain)   shift
+      if [ $# -eq 0 ]; then cmd_chain_overview; else cmd_chain "$@"; fi ;;
+    # ---- Tool scene ------------------------------------------------------
     bootstrap) shift; cmd_bootstrap "$@" ;;
     uninstall) shift; cmd_uninstall "$@" ;;
     upgrade)   shift; cmd_upgrade "$@" ;;
