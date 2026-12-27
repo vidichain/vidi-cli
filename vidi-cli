@@ -133,6 +133,9 @@ usage: vidi <verb> [args]
   stop                                     graceful stop (stop file + VRAM check)
   pool    join <vidi1-address> [--pool HOST:PORT]
                                            configure pool mining and probe the pool
+  upgrade [--check] [--rollback COMPONENT] [--resume] [cli|mine|wallet|pack|mcp]
+                                           update installed components (same
+                                           pinned release faces; .bak rollback)
   chain   <tool> [key=value ...]           query the chain (read-only MCP faces)
   bootstrap [--from URL|PATH] [--add-path] install vidi itself (the
                                            `curl -fsSL <url>/vidi-cli | bash` face)
@@ -199,6 +202,10 @@ cmd_install() {
     need msiexec
     local tgt
     tgt="$(cygpath -w "$dest/msi-root")"
+    # msiexec /a SKIPS existing files in the target dir — a dirty root
+    # would leave a stale binary in place and an upgrade that updates
+    # nothing. Extract into a clean root every time.
+    rm -rf "$dest/msi-root"
     say "install: extracting MSI (administrative extract, no system install)"
     msiexec //a "$(cygpath -w "$dl_dir/$asset")" //qn TARGETDIR="$tgt" \
       || die "msiexec extraction failed"
@@ -206,6 +213,7 @@ cmd_install() {
   else
     need dpkg-deb
     say "install: extracting DEB (dpkg -x, no system install)"
+    rm -rf "$dest/deb-root"
     dpkg -x "$dl_dir/$asset" "$dest/deb-root"
     exe="$(find "$dest/deb-root" -name 'mine_8b_net' -type f -print 2>/dev/null | head -1)"
     [ -n "$exe" ] && chmod +x "$exe"
@@ -368,25 +376,54 @@ cmd_wallet() {
   local verb="${1:-init}"; shift || true
   [ "$verb" = "init" ] || die "wallet: unknown verb: $verb (only init is supported)"
   local key="$VIDI_HOME/key/miner.key"
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --out) key="$2"; shift 2 ;;
-      *) die "wallet: unknown argument: $1 (see --help)" ;;
-    esac
-  done
   local wallet="${VIDI_CLI_WALLET_BIN:-$(command -v vidi-wallet || true)}"
   [ -n "$wallet" ] || die "vidi-wallet binary not found (set VIDI_CLI_WALLET_BIN or add vidi-wallet to PATH)"
   mkdir -p "$(dirname "$key")"
+  # Passphrase face: forward the --passphrase-* flags to vidi-wallet init
+  # (the key lands as a VDK2 encrypted keystore; mine refuses encrypted
+  # keys until they are unwrapped with `vidi-wallet decrypt`).
+  local pp_flags=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --out) key="$2"; shift 2 ;;
+      --passphrase-file|--passphrase-env)
+        [ $# -ge 2 ] || die "wallet init: $1 needs a value"
+        pp_flags+=("$1" "$2"); shift 2 ;;
+      --passphrase-stdin) pp_flags+=("--passphrase-stdin"); shift ;;
+      *) die "wallet init: unknown argument: $1 (see --help)" ;;
+    esac
+  done
   say "wallet: generating key $key (ML-DSA-87)"
-  "$wallet" keygen "$key" || die "keygen failed"
-  local line addr
-  line="$("$wallet" show "$key")" || die "key show failed"
+  if [ ${#pp_flags[@]} -gt 0 ]; then
+    "$wallet" init "$key" "${pp_flags[@]}" || die "key init failed"
+  else
+    "$wallet" init "$key" || die "key init failed"
+  fi
+  local line addr addr_ck
+  line="$("$wallet" show "$key" 2>/dev/null)" || true
+  # An encrypted key's show face refuses by design — parse from init output
+  # instead: re-run the address faces through a fresh show when plaintext.
+  if [ -z "$line" ] && [ "$(head -c 4 "$key" 2>/dev/null)" != "VDK2" ]; then
+    die "key show failed"
+  fi
+  if [ "$(head -c 4 "$key" 2>/dev/null)" = "VDK2" ]; then
+    # encrypted: pull the address from the init stdout the caller saw —
+    # re-read it from the wallet by decrypting is wrong (needs the secret);
+    # the init face already printed it, so surface the file face only.
+    save_config KEY_FILE "$key"
+    say "wallet OK: encrypted key $key (VDK2) — path only; key material never printed"
+    say "wallet OK: address printed above by vidi-wallet init; unwrap before mining"
+    return
+  fi
   addr="$(printf '%s\n' "$line" | sed -n 's/^address: //p' | head -1)"
+  addr_ck="$(printf '%s\n' "$line" | sed -n 's/^address (checksummed): //p' | head -1)"
   [ -n "$addr" ] || die "could not parse address from vidi-wallet show"
   save_config KEY_FILE "$key"
   save_config WALLET_ADDR "$addr"
+  [ -n "$addr_ck" ] && save_config WALLET_ADDR_CK "$addr_ck"
   say "wallet OK: key $key (path only; key material never printed)"
   say "wallet OK: address $addr"
+  [ -n "$addr_ck" ] && say "wallet OK: address (checksummed) $addr_ck"
 }
 
 # =================================================================== mine ===
@@ -420,6 +457,9 @@ cmd_mine() {
     *) tls="1"; [ -n "$pin" ] || pin="$SHIPPED_NODE_PIN" ;;
   esac
   local keyf="$(cfg KEY_FILE "")"
+  if [ -n "$keyf" ] && [ -f "$keyf" ] && [ "$(head -c 4 "$keyf" 2>/dev/null)" = "VDK2" ]; then
+    die "key file $keyf is a VDK2 encrypted key — the miner reads plaintext keys; unwrap it first: vidi-wallet decrypt <enc> <out> --passphrase-*"
+  fi
   local pool_addr="$(cfg POOL_ADDR "")" pool_wallet="$(cfg POOL_WALLET "")"
   if [ -n "$pool_addr" ] && [ -z "$pool_wallet" ]; then
     die "pool addr is set but no settlement wallet — run: vidi pool join <vidi1-address>"
@@ -575,16 +615,27 @@ cmd_pool() {
   else
     die "pool probe FAILED — $host:$port unreachable"
   fi
-  # The pool hello wants the settlement wallet as hex: the vidi1 display
-  # form IS that hex ("vidi" + "1" + 66 lowercase hex of the 33-byte
-  # address, no checksum) — vidi-wallet show and miner --print-pk agree.
-  local wallet_hex
+  # The pool hello wants the settlement wallet as hex. Three accepted
+  # input forms: the bare display form ("vidi1" + 66 lowercase hex, no
+  # checksum), the checksummed display form (vidi1 + 66 hex + 8-hex
+  # checksum — verified fail-closed before acceptance), or raw 66-hex.
+  local wallet_hex body ck want
   case "$addr" in
-    vidi1*) wallet_hex="${addr#vidi1}" ;;
-    *) wallet_hex="$addr" ;;
+    vidi1*) body="${addr#vidi1}" ;;
+    *) body="$addr" ;;
   esac
+  if [ ${#body} -eq 66 ]; then
+    wallet_hex="$body"
+  elif [ ${#body} -eq 74 ]; then
+    wallet_hex="${body:0:66}"; ck="${body:66}"
+    need py
+    want="$(printf '%s' "$wallet_hex" | py -c 'import hashlib,sys;b=bytes.fromhex(sys.stdin.read().strip());print(hashlib.sha256(b"vidi-address-checksum-v1"+b).hexdigest()[:8])')"
+    [ "$ck" = "$want" ] || die "pool join: address checksum mismatch (got $ck, want $want) — refusing a possibly mistyped recipient"
+  else
+    die "pool join: wallet must be vidi1… (66-hex, optionally +8-hex checksum) or raw 66-hex, got: $addr"
+  fi
   if ! printf '%s' "$wallet_hex" | grep -qE '^[0-9a-f]{66}$'; then
-    die "pool join: wallet must be vidi1… (66-hex data part) or raw 66-hex, got: $addr"
+    die "pool join: wallet body must be 66 lowercase hex chars, got: $wallet_hex"
   fi
   save_config POOL_ADDR "$pool"
   save_config POOL_WALLET "$wallet_hex"
@@ -728,6 +779,20 @@ cmd_bootstrap() {
   mv -f "$stage" "$dst_dir/vidi"
   chmod +x "$dst_dir/vidi"
   say "bootstrap: installed $dst_dir/vidi"
+  # Windows faces (cmd.exe / PowerShell) cannot execute an extensionless
+  # bash script — PATH lookup would fall through to file association and
+  # pop a NEW console window. Install a .cmd shell next to the script:
+  # `vidi <args>` runs bash in the SAME console, inline output.
+  if is_windows; then
+    need bash
+    local win_script
+    win_script="$(cygpath -w "$dst_dir/vidi")"
+    cat > "$dst_dir/vidi.cmd" <<EOF
+@echo off
+bash "$win_script" %*
+EOF
+    say "bootstrap: installed $dst_dir/vidi.cmd (cmd.exe / PowerShell inline shell)"
+  fi
   case ":$PATH:" in
     *":$dst_dir:"*) : ;;
     *)
@@ -795,6 +860,12 @@ cmd_uninstall() {
   else
     say "uninstall: no installed copy at $CLI_BIN"
   fi
+  # The Windows .cmd shell installed beside the script
+  if [ -f "$HOME/.local/bin/vidi.cmd" ]; then
+    rm -f "$HOME/.local/bin/vidi.cmd" 2>/dev/null \
+      && say "uninstall: removed $HOME/.local/bin/vidi.cmd" \
+      || say "uninstall: could not remove $HOME/.local/bin/vidi.cmd (in use) — delete it after closing this session"
+  fi
   # Old command-name installs (the CLI used to install as "vidi-cli")
   if [ -f "$HOME/.local/bin/vidi-cli" ]; then
     say "uninstall: old-name copy found at $HOME/.local/bin/vidi-cli — remove it: rm -f $HOME/.local/bin/vidi-cli"
@@ -833,6 +904,185 @@ cmd_uninstall() {
   fi
 }
 
+# ================================================================ upgrade ===
+# upgrade [--check] [--rollback COMPONENT] [--resume] [COMPONENT...]
+# Components: cli | mine | wallet | pack | mcp (none = all). --check only
+# reports. Every update rides the SAME pinned release faces as bootstrap/
+# install (SHA256SUMS fail-closed; a tampered artifact refuses the update)
+# and swaps atomically with a .bak of the previous binary (--rollback).
+cmd_upgrade() {
+  local check=0 rollback="" resume=0
+  local comps=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) check=1; shift ;;
+      --rollback) rollback="$2"; shift 2 ;;
+      --resume) resume=1; shift ;;
+      cli|mine|wallet|pack|mcp) comps+=("$1"); shift ;;
+      *) die "upgrade: unknown argument/component: $1 (see --help)" ;;
+    esac
+  done
+  [ ${#comps[@]} -gt 0 ] || comps=(cli mine wallet pack mcp)
+  if [ -n "$rollback" ]; then
+    case " ${comps[*]} " in *" cli "*) ;; *) comps=(cli mine wallet pack mcp) ;; esac
+    cmd_upgrade_rollback "$rollback"; return
+  fi
+  local c
+  for c in "${comps[@]}"; do
+    case "$c" in
+      cli)    upgrade_cli "$check" ;;
+      mine)   upgrade_mine "$check" "$resume" ;;
+      wallet) upgrade_wallet "$check" ;;
+      pack)   upgrade_pack "$check" ;;
+      mcp)    upgrade_mcp "$check" ;;
+    esac
+  done
+}
+
+# bak path helper: <file>.bak (one generation, restored by --rollback)
+bak_of() { echo "$1.bak"; }
+
+swap_with_bak() { # swap_with_bak NEW OLD — atomic-ish: old → .bak, new → old
+  local new="$1" old="$2"
+  [ -f "$old" ] && cp -f "$old" "$(bak_of "$old")"
+  mv -f "$new" "$old"
+}
+
+upgrade_cli() {
+  local check="$1"
+  local src="${VIDI_BOOTSTRAP_FROM:-$BOOTSTRAP_URL}"
+  [ -n "$src" ] || { say "upgrade cli: no source configured (set VIDI_BOOTSTRAP_FROM or the release URL) — skipped"; return; }
+  local local_f="$CLI_BIN"
+  [ -f "$local_f" ] || { say "upgrade cli: not installed at $local_f — use bootstrap first"; return; }
+  local stage="$VIDI_HOME/bin/.upgrade-cli"
+  rm -rf "$stage"; mkdir -p "$stage"
+  case "$src" in
+    http://*|https://*|file://*)
+      local base="${src%/*}"
+      dl "$src" "$stage/vidi-cli"
+      dl "$base/vidi-cli.sha256" "$stage/vidi-cli.sha256" ;;
+    *)
+      local srcf="${src#file://}"
+      [ -f "$srcf" ] || die "upgrade cli: source not found: $srcf"
+      [ -f "$srcf.sha256" ] || die "upgrade cli: no vidi-cli.sha256 manifest next to $srcf — refusing (fail-closed)"
+      cp "$srcf" "$stage/vidi-cli"
+      cp "$srcf.sha256" "$stage/vidi-cli.sha256" ;;
+  esac
+  ( cd "$stage" && sha256sum -c vidi-cli.sha256 >/dev/null ) \
+    || die "upgrade cli: checksum FAILED — refusing (tamper guard)"
+  local have remote
+  have="$(sha256sum "$local_f" | cut -d' ' -f1)"
+  remote="$(cut -d' ' -f1 < "$stage/vidi-cli.sha256")"
+  if [ "$have" = "$remote" ]; then
+    say "upgrade cli: already latest (sha ${have:0:16}) — zero action"
+    rm -rf "$stage"; return
+  fi
+  if [ "$check" = 1 ]; then
+    say "upgrade cli: local ${have:0:16} / latest ${remote:0:16} / action: reinstall via bootstrap"
+    return
+  fi
+  swap_with_bak "$stage/vidi-cli" "$local_f"
+  chmod +x "$local_f"
+  say "upgrade cli: updated (sha ${remote:0:16}; previous kept at $(bak_of "$local_f"))"
+  say "upgrade cli: smoke — $("$local_f" version)"
+}
+
+upgrade_mine() {
+  local check="$1" resume="$2"
+  local exe="${VIDI_CLI_MINE_EXE:-$(cfg MINE_EXE "")}"
+  local tag="${VIDI_RELEASE:-$DEFAULT_RELEASE}"
+  # local version from BUILD-INFO.txt beside the binary (installer layout)
+  local localver="?"
+  if [ -n "$exe" ]; then
+    local info="$(dirname "$exe")/BUILD-INFO.txt"
+    [ -f "$info" ] && localver="$(grep -m1 -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' "$info" | head -1)"
+    [ -z "$localver" ] || [ "$localver" = "?" ] || localver="v$localver"
+    case "$tag" in "$localver") say "upgrade mine: already latest ($localver) — zero action"; return ;; esac
+  fi
+  if [ "$check" = 1 ]; then
+    say "upgrade mine: local ${localver} / latest $tag / action: release install (graceful stop first if mining)"
+    return
+  fi
+  # Graceful stop before a binary swap — never swap under a live miner.
+  local was_running=0
+  if [ -f "$MINE_PID" ] && kill -0 "$(cat "$MINE_PID" 2>/dev/null)" 2>/dev/null; then
+    say "upgrade mine: miner running — graceful stop (VRAM gate) before the swap"
+    was_running=1
+    cmd_stop
+  fi
+  cmd_install --release "$tag" || die "upgrade mine: release install failed — previous binary untouched"
+  local newexe="$(cfg MINE_EXE "")"
+  # The freshly extracted exe replaces the configured face atomically with
+  # a .bak of the previous one.
+  if [ -n "$exe" ] && [ "$exe" != "$newexe" ] && [ -f "$exe" ]; then
+    cp -f "$exe" "$(bak_of "$exe")"
+    say "upgrade mine: previous binary kept at $(bak_of "$exe")"
+  fi
+  say "upgrade mine: updated to $tag — $("$newexe" --vidicli-smoke-probe 2>&1 | head -1)"
+  if [ "$was_running" = 1 ] && [ "$resume" = 1 ]; then
+    say "upgrade mine: resuming mining"
+    cmd_mine
+  fi
+}
+
+upgrade_wallet() {
+  local check="$1"
+  local wallet="${VIDI_CLI_WALLET_BIN:-$(command -v vidi-wallet || true)}"
+  if [ -z "$wallet" ]; then
+    say "upgrade wallet: not provisioned (set VIDI_CLI_WALLET_BIN) — skipped"; return
+  fi
+  # The wallet has no pinned binary release channel wired into this face
+  # yet; report honestly instead of guessing a version.
+  say "upgrade wallet: managed externally ($wallet) — no pinned release channel; skipped"
+}
+
+upgrade_pack() {
+  local check="$1"
+  local pack="$(cfg PACK_DIR "")"
+  [ -n "$pack" ] && [ -f "$pack/manifest.json" ] || { say "upgrade pack: no pack configured — run: vidi fetch"; return; }
+  local local_date
+  local_date="$(py -c 'import json,sys;print(json.load(open(sys.argv[1])).get("date","?"))' "$pack/manifest.json" 2>/dev/null || echo '?')"
+  local base="https://github.com/$MODELS_REPO/releases/download/$PACK_TAG"
+  local pub="$VIDI_HOME/downloads/$PACK_TAG"
+  mkdir -p "$pub"
+  dl "$base/manifest.json" "$pub/manifest.json"
+  local remote_date
+  remote_date="$(py -c 'import json,sys;print(json.load(open(sys.argv[1])).get("date","?"))' "$pub/manifest.json" 2>/dev/null || echo '?')"
+  if cmp -s "$pack/manifest.json" "$pub/manifest.json"; then
+    say "upgrade pack: already latest (date $local_date) — zero action"
+  elif [ "$check" = 1 ]; then
+    say "upgrade pack: local date $local_date / latest $remote_date / action: vidi fetch --fresh"
+  else
+    die "upgrade pack: the published pack differs from the local one — pack updates are a vidi fetch --fresh face (tens of GB); run it explicitly"
+  fi
+}
+
+upgrade_mcp() {
+  local check="$1"
+  local mcp="${VIDI_CLI_MCP_BIN:-$(command -v vidi-mcp || true)}"
+  if [ -z "$mcp" ]; then
+    say "upgrade mcp: not provisioned (set VIDI_CLI_MCP_BIN) — skipped"; return
+  fi
+  say "upgrade mcp: managed externally ($mcp) — no pinned release channel; skipped"
+}
+
+cmd_upgrade_rollback() {
+  local comp="$1"
+  case "$comp" in
+    cli)
+      local bak="$(bak_of "$CLI_BIN")"
+      [ -f "$bak" ] || die "rollback cli: no backup at $bak (nothing to roll back)"
+      mv -f "$bak" "$CLI_BIN"
+      say "rollback cli: restored previous (smoke — $("$CLI_BIN" version))" ;;
+    mine)
+      local exe="$(cfg MINE_EXE "")" bak="$(bak_of "$(cfg MINE_EXE "")")"
+      [ -f "$bak" ] || die "rollback mine: no backup at $bak (nothing to roll back)"
+      swap_with_bak "$bak" "$exe"
+      say "rollback mine: restored previous binary $exe" ;;
+    *) die "rollback: component $comp has no binary backup face" ;;
+  esac
+}
+
 # =================================================================== main ===
 migrate_old_config
 # The piped one-liner (`curl -fsSL <url>/vidi-cli | bash`) runs with no args
@@ -850,6 +1100,7 @@ else
     chain)     shift; cmd_chain "$@" ;;
     bootstrap) shift; cmd_bootstrap "$@" ;;
     uninstall) shift; cmd_uninstall "$@" ;;
+    upgrade)   shift; cmd_upgrade "$@" ;;
     status)    shift; cmd_status "$@" ;;
     version|--version|-V) echo "vidi $VERSION" ;;
     help|-h|--help|"") usage ;;
