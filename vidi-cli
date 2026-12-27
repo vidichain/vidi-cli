@@ -813,7 +813,7 @@ cmd_bootstrap() {
   if is_windows; then
     need bash
     local win_script
-    win_script="$(cygpath -w "$dst_dir/vidi")"
+    win_script="$(cygpath -m "$dst_dir/vidi")"  # mixed mode C:/... — bash rejects backslash paths
     cat > "$dst_dir/vidi.cmd" <<EOF
 @echo off
 bash "$win_script" %*

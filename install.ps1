@@ -60,7 +60,7 @@ Say "sha256 OK against the published manifest ($($have.Substring(0,16)))"
 
 # ---- install the script + the Windows console shell ---------------------
 Move-Item -Force $stageFile $ScriptPath
-$winScript = (Resolve-Path $ScriptPath).Path
+$winScript = (Resolve-Path $ScriptPath).Path.Replace('\','/')  # forward slashes: bash rejects C:\Users\... paths
 @"
 @echo off
 bash "$winScript" %*
