@@ -60,13 +60,38 @@ Say "sha256 OK against the published manifest ($($have.Substring(0,16)))"
 
 # ---- install the script + the Windows console shell ---------------------
 Move-Item -Force $stageFile $ScriptPath
-$winScript = (Resolve-Path $ScriptPath).Path.Replace('\','/')  # forward slashes: bash rejects C:\Users\... paths
+# Bulletproof shell template (entry-proven on cmd/PowerShell/Git Bash):
+# %~dp0 derives the script from the shell's own directory, the bash probe
+# is an existence chain with NO pipes (a `where bash` pipe inside cmd
+# cannot see the parent's set variables and always fell to the WSL
+# branch), Git Bash is called by absolute path with a forward-slash
+# script argument, WSL (/mnt/c) is the fallback, and no-bash fails
+# closed with guidance.
 @"
 @echo off
-bash "$winScript" %*
+setlocal
+set "SCRIPT=%~dp0vidi"
+set "SCRIPT=%SCRIPT:\=/%"
+set "BASH_EXE="
+if exist "C:\Program Files\Git\usr\bin\bash.exe" set "BASH_EXE=C:\Program Files\Git\usr\bin\bash.exe"
+if not defined BASH_EXE if exist "C:\Program Files\Git\bin\bash.exe" set "BASH_EXE=C:\Program Files\Git\bin\bash.exe"
+if not defined BASH_EXE if exist "%ProgramFiles%\Git\usr\bin\bash.exe" set "BASH_EXE=%ProgramFiles%\Git\usr\bin\bash.exe"
+if not defined BASH_EXE if exist "%LOCALAPPDATA%\Programs\Git\usr\bin\bash.exe" set "BASH_EXE=%LOCALAPPDATA%\Programs\Git\usr\bin\bash.exe"
+if defined BASH_EXE (
+  "%BASH_EXE%" "%SCRIPT%" %*
+  exit /b %ERRORLEVEL%
+)
+where wsl >nul 2>nul
+if not errorlevel 1 (
+  set "WSLPATH=%SCRIPT:C:/=/mnt/c/%"
+  wsl -e bash "%WSLPATH%" %*
+  exit /b %ERRORLEVEL%
+)
+echo vidi: no bash found - install Git Bash, then re-run install
+exit /b 1
 "@ | Set-Content -Path $CmdPath -Encoding ascii
 Say "installed $ScriptPath"
-Say "installed $CmdPath (cmd.exe / PowerShell inline shell)"
+Say "installed $CmdPath (cmd.exe / PowerShell inline shell; Git Bash absolute-path probe, WSL fallback)"
 
 # ---- user PATH (traceable, reversible) ----------------------------------
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

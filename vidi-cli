@@ -811,14 +811,33 @@ cmd_bootstrap() {
   # pop a NEW console window. Install a .cmd shell next to the script:
   # `vidi <args>` runs bash in the SAME console, inline output.
   if is_windows; then
-    need bash
-    local win_script
-    win_script="$(cygpath -m "$dst_dir/vidi")"  # mixed mode C:/... — bash rejects backslash paths
-    cat > "$dst_dir/vidi.cmd" <<EOF
+    # Bulletproof shell template (entry-proven): %~dp0 self-locates, the
+    # bash probe is an existence chain with no pipes, WSL fallback, and a
+    # fail-closed guidance line. Same block install.ps1 generates.
+    cat > "$dst_dir/vidi.cmd" <<'EOF'
 @echo off
-bash "$win_script" %*
+setlocal
+set "SCRIPT=%~dp0vidi"
+set "SCRIPT=%SCRIPT:\=/%"
+set "BASH_EXE="
+if exist "C:\Program Files\Git\usr\bin\bash.exe" set "BASH_EXE=C:\Program Files\Git\usr\bin\bash.exe"
+if not defined BASH_EXE if exist "C:\Program Files\Git\bin\bash.exe" set "BASH_EXE=C:\Program Files\Git\bin\bash.exe"
+if not defined BASH_EXE if exist "%ProgramFiles%\Git\usr\bin\bash.exe" set "BASH_EXE=%ProgramFiles%\Git\usr\bin\bash.exe"
+if not defined BASH_EXE if exist "%LOCALAPPDATA%\Programs\Git\usr\bin\bash.exe" set "BASH_EXE=%LOCALAPPDATA%\Programs\Git\usr\bin\bash.exe"
+if defined BASH_EXE (
+  "%BASH_EXE%" "%SCRIPT%" %*
+  exit /b %ERRORLEVEL%
+)
+where wsl >nul 2>nul
+if not errorlevel 1 (
+  set "WSLPATH=%SCRIPT:C:/=/mnt/c/%"
+  wsl -e bash "%WSLPATH%" %*
+  exit /b %ERRORLEVEL%
+)
+echo vidi: no bash found - install Git Bash, then re-run install
+exit /b 1
 EOF
-    say "bootstrap: installed $dst_dir/vidi.cmd (cmd.exe / PowerShell inline shell)"
+    say "bootstrap: installed $dst_dir/vidi.cmd (cmd.exe / PowerShell inline shell; Git Bash absolute-path probe, WSL fallback)"
   fi
   case ":$PATH:" in
     *":$dst_dir:"*) : ;;
