@@ -1,0 +1,858 @@
+#!/usr/bin/env bash
+# vidi — one-line VIDI miner setup: install, fetch, wallet, mine, pool, chain.
+#
+# A thin wrapper over the published VIDI artifacts. It downloads and verifies
+# the miner release, fetches and verifies the weight pack (resumable), creates
+# a wallet key, runs the miner solo or against a pool, and queries the chain
+# through the read-only vidi-mcp face. It never edits a config file by hand:
+# every verb reads and writes the same config.env that vidi itself owns.
+#
+# Conventions:
+#   - progress lines go to stdout; every error goes to stderr as
+#     "vidi: ..." and exits non-zero (usage errors exit 2)
+#   - key files are referenced by PATH only; no key material is ever placed
+#     in argv, environment variables or command output
+#   - downloads come from the pinned GitHub release faces plus the
+#     vidilab.vidichain.com mirror; no third-party sources
+#   - the miner is stopped gracefully only: a stop-sentinel file (TN_STOP_FILE),
+#     never a hard kill; after a stop the VRAM floor is checked loudly
+set -euo pipefail
+
+VERSION="0.1.0"
+MINE_REPO="vidichain/vidi-mine"
+MODELS_REPO="vidichain/vidi-models"
+PACK_TAG="pack-qwen3-8b-n388-v1"
+PACK_WQ="c486cd1d62994d07"          # manifest pack.wq of the pinned pack
+DEFAULT_RELEASE="v0.3.6"
+# Pinned TLS node face (same published default as vidi-mcp): seed0-direct
+# with the shipped cert fingerprint. mine.vidichain.com round-robins three
+# seeds with per-seed certificates, so a single-pin face points at seed0.
+DEFAULT_NODE_RPC="seed0-direct.vidichain.com:9211"
+LOCAL_NODE_RPC="127.0.0.1:9211"
+SHIPPED_NODE_PIN="7160bc1e0de91079" # shipped TLS pin face (vidi-mcp upstream.rs)
+DEFAULT_POOL="mine.vidichain.com:9211"
+LAB_PACKS="https://vidilab.vidichain.com/packs"
+CHAIN_TOOLS="chain_tip miner_count escrow_summary verify_committee supply_snapshot chain_activity mining_guide"
+
+VIDI_HOME="${VIDI_HOME:-$HOME/.vidi}"
+CONFIG="$VIDI_HOME/config.env"
+OLD_CONFIG="$HOME/.vidicli/config.env"   # pre-relocation face; migrated on boot
+CLI_BIN="$HOME/.local/bin/vidi"      # bootstrap install target (PATH face)
+PATH_LOG="$VIDI_HOME/path-changes.log"   # PATH auto-add trace (reversible)
+BOOTSTRAP_URL=""                          # published one-liner URL — pending the
+                                          # owner's release-window call; pass
+                                          # --from <path> for local installs
+MINE_STOP="$VIDI_HOME/mine-stop"
+MINE_LOG="$VIDI_HOME/mine.log"
+MINE_PID="$VIDI_HOME/mine.pid"
+
+# migrate_old_config — the config used to live at ~/.vidicli/config.env;
+# it now lives at ~/.vidi/config.env so an installed vidi works from any
+# cwd. The move is automatic, once, and the old file is kept as .migrated.
+migrate_old_config() {
+  if [ -f "$OLD_CONFIG" ] && [ ! -f "$CONFIG" ]; then
+    mkdir -p "$VIDI_HOME"
+    cp "$OLD_CONFIG" "$CONFIG" && mv "$OLD_CONFIG" "$OLD_CONFIG.migrated" \
+      && say "config migrated: $OLD_CONFIG -> $CONFIG (old file kept as .migrated)"
+  fi
+}
+
+die()  { echo "vidi: $*" >&2; exit 1; }
+warn() { echo "vidi: warning: $*" >&2; }
+say()  { echo "vidi: $*"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1 (install it and retry)"; }
+
+py() { # python3-or-python resolver (single system dependency face)
+  if command -v python3 >/dev/null 2>&1; then python3 "$@"
+  elif command -v python >/dev/null 2>&1; then python "$@"
+  else die "missing dependency: python3 (or python)"; fi
+}
+
+is_windows() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; *) return 1 ;; esac; }
+
+# ---------------------------------------------------------------- config ---
+load_config() { [ -f "$CONFIG" ] && . "$CONFIG" || true; }
+
+# save_config KEY VALUE... — rewrite config.env with the given values applied.
+# Values are shell-quoted; the file stays sourceable by every verb.
+save_config() {
+  need awk
+  mkdir -p "$VIDI_HOME"
+  local tmp="$CONFIG.tmp" key="$1" val="$2"
+  { [ -f "$CONFIG" ] && grep -v "^${key}=" "$CONFIG" || true; } > "$tmp"
+  printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$CONFIG"
+}
+
+cfg() { # cfg KEY DEFAULT — read one value from config/env (env wins)
+  local k="$1" d="${2:-}"
+  load_config
+  eval "printf '%s' \"\${${k}:-\$d}\""
+}
+
+# ---------------------------------------------------------------- docker ---
+# dl URL DEST — resumable download (curl -C - picks up a partial DEST).
+dl() {
+  need curl
+  local url="$1" out="$2" remote
+  mkdir -p "$(dirname "$out")"
+  if [ -f "$out" ]; then
+    # complete-file guard: curl -C - on a finished file is a 416 round-trip
+    remote="$(curl -sIL "$url" | tr -d '\r' | awk 'tolower($1)=="content-length:"{n=$2} END{print n}')"
+    local have; have=$(stat -c %s "$out" 2>/dev/null || wc -c < "$out")
+    if [ -n "$remote" ] && [ "$have" = "$remote" ]; then
+      say "dl: $out already complete ($have bytes) — skip"
+      return 0
+    fi
+  fi
+  curl -fL -C - --retry 3 -sS -o "$out" "$url" || die "download failed: $url"
+}
+
+# sha_ok DIR SUMSFILE --ignore-missing — coreutils check, present rows must
+# all report OK (a platform-sums file listing other-OS assets needs the flag).
+sha_ok() {
+  need sha256sum
+  local flags=""
+  [ "${3:-}" = "--ignore-missing" ] && flags="--ignore-missing"
+  ( cd "$1" && sha256sum -c $flags "$2" >/dev/null ) || die "checksum check FAILED: $1/$2"
+}
+
+# ---------------------------------------------------------------- usage ---
+usage() {
+cat <<'EOF'
+vidi — one-line VIDI miner setup
+
+usage: vidi <verb> [args]
+
+  install [--release TAG] [--dest DIR]     download + verify + smoke-test the miner release
+  fetch   [--dest DIR] [--fresh] [--verify-only] [--from-dir DIR] [--fixtures]
+                                           download + verify the weight pack (resumable)
+  wallet init [--out KEYFILE]              create a miner/wallet key, print its address
+  mine    [--backend cuda|wgsl|auto] [--foreground]
+                                           start mining from the saved config
+  stop                                     graceful stop (stop file + VRAM check)
+  pool    join <vidi1-address> [--pool HOST:PORT]
+                                           configure pool mining and probe the pool
+  chain   <tool> [key=value ...]           query the chain (read-only MCP faces)
+  bootstrap [--from URL|PATH] [--add-path] install vidi itself (the
+                                           `curl -fsSL <url>/vidi-cli | bash` face)
+  uninstall [--purge] [--yes]              remove the CLI + config (data kept
+                                           without --purge; purge asks to confirm)
+  status                                   show saved config and miner state
+  version                                  print version
+  help                                     this text
+
+chain tools: chain_tip miner_count escrow_summary verify_committee
+             supply_snapshot chain_activity mining_guide
+
+Environment (all optional): VIDI_HOME (state dir, default ~/.vidi),
+VIDI_RELEASE, VIDI_NODE_RPC, VIDI_NODE_PIN, VIDI_POOL, VIDI_CLI_MINE_EXE,
+VIDI_CLI_WALLET_BIN, VIDI_CLI_MCP_BIN, VIDI_BOOTSTRAP_FROM,
+VIDI_BOOTSTRAP_MANIFEST, MCP_INDEX, MCP_NODE_RPC, MCP_NODE_PIN.
+
+The miner release, the weight pack and the chain faces are checked against
+published SHA256SUMS before anything is trusted. Stop is graceful only.
+Mine on the level. AI work, human vidi.
+EOF
+}
+
+# ================================================================ install ===
+# install [--release TAG] [--dest DIR]
+# Judgment face: download -> checksum -> (gpg) -> smoke-test -> config write.
+cmd_install() {
+  local tag="${VIDI_RELEASE:-$DEFAULT_RELEASE}" dest="$VIDI_HOME/bin"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --release) tag="$2"; shift 2 ;;
+      --dest) dest="$2"; shift 2 ;;
+      *) die "install: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  need sha256sum
+  local base="https://github.com/$MINE_REPO/releases/download/$tag"
+  local dl_dir="$VIDI_HOME/downloads/$tag"
+  mkdir -p "$dl_dir" "$dest"
+  local asset ext
+  if is_windows; then asset="vidi-mine-${tag#v}-x64.msi"; ext=msi; else
+    asset="vidi-mine_${tag#v}-1_amd64.deb"; ext=deb; fi
+  say "install: downloading $asset (+SHA256SUMS) from $MINE_REPO $tag"
+  dl "$base/SHA256SUMS.txt" "$dl_dir/SHA256SUMS.txt"
+  dl "$base/$asset" "$dl_dir/$asset"
+  sha_ok "$dl_dir" SHA256SUMS.txt --ignore-missing
+  say "install: SHA256SUMS OK ($asset)"
+  if command -v gpg >/dev/null 2>&1 && gpg --list-keys >/dev/null 2>&1; then
+    dl "$base/SHA256SUMS.txt.asc" "$dl_dir/SHA256SUMS.txt.asc" \
+      && gpg --verify "$dl_dir/SHA256SUMS.txt.asc" "$dl_dir/SHA256SUMS.txt" \
+      && say "install: GPG signature OK" \
+      || warn "GPG signature not verified (key not in keyring?) — SHA256SUMS check still holds"
+  else
+    warn "gpg unavailable — skipping signature check (SHA256SUMS check still holds)"
+  fi
+  # Smoke test: extract without a system install (msiexec /a is a plain
+  # administrative extraction; dpkg -x never registers), then prove the
+  # binary executes. mine_8b_net has no --version face; the deterministic
+  # probe is an unknown-argument rejection: exit 2 + "M8NET FATAL:" line,
+  # judged in milliseconds before any pack/GPU init (same exit code family
+  # as real argument parsing).
+  local exe
+  if [ "$ext" = msi ]; then
+    need msiexec
+    local tgt
+    tgt="$(cygpath -w "$dest/msi-root")"
+    say "install: extracting MSI (administrative extract, no system install)"
+    msiexec //a "$(cygpath -w "$dl_dir/$asset")" //qn TARGETDIR="$tgt" \
+      || die "msiexec extraction failed"
+    exe="$(find "$dest/msi-root" -name 'mine_8b_net.exe' -print 2>/dev/null | head -1)"
+  else
+    need dpkg-deb
+    say "install: extracting DEB (dpkg -x, no system install)"
+    dpkg -x "$dl_dir/$asset" "$dest/deb-root"
+    exe="$(find "$dest/deb-root" -name 'mine_8b_net' -type f -print 2>/dev/null | head -1)"
+    [ -n "$exe" ] && chmod +x "$exe"
+  fi
+  [ -n "$exe" ] || die "extracted package contains no mine_8b_net binary"
+  local smoke rc=0
+  smoke="$("$exe" --vidicli-smoke-probe 2>&1 | head -1)" || rc=$?
+  case "$smoke" in
+    "M8NET FATAL: unknown argument"*) say "install: smoke OK — binary executes ($smoke)" ;;
+    *) die "smoke test failed: unexpected output: $smoke" ;;
+  esac
+  save_config MINE_EXE "$exe"
+  say "install OK: $tag -> $exe"
+}
+
+# ================================================================== fetch ===
+# fetch [--dest DIR] [--fresh] [--verify-only] [--from-dir DIR] [--fixtures]
+# Pack recipe = the pinned REVISION.txt: 55 weight volumes + 5 fixture
+# volumes -> concatenate -> untar -> SHA256SUMS (658 rows) -> pack.wq check.
+cmd_fetch() {
+  need sha256sum
+  local dest="$VIDI_HOME/pack-8b-int8" fresh=0 verify_only=0 from_dir="" fixtures=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dest) dest="$2"; shift 2 ;;
+      --fresh) fresh=1; shift ;;
+      --verify-only) verify_only=1; shift ;;
+      --from-dir) from_dir="$2"; shift 2 ;;
+      --fixtures) fixtures=1; shift ;;
+      *) die "fetch: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  mkdir -p "$dest"
+  local base="https://github.com/$MODELS_REPO/releases/download/$PACK_TAG"
+
+  if [ "$fixtures" = 1 ]; then cmd_fetch_fixtures; return; fi
+
+  say "fetch: pack $PACK_TAG -> $dest"
+
+  # --verify-only: read-only face over an existing pack. The local SHA256SUMS
+  # is compared byte-wise against the published one (drift = loud failure),
+  # then every listed file is re-hashed. Nothing is written into the pack.
+  if [ "$verify_only" = 1 ]; then
+    [ -f "$dest/SHA256SUMS" ] || die "verify-only: no SHA256SUMS in $dest"
+    [ -f "$dest/manifest.json" ] || die "verify-only: no manifest.json in $dest"
+    local pub="$VIDI_HOME/downloads/$PACK_TAG"
+    mkdir -p "$pub"
+    dl "$base/SHA256SUMS" "$pub/SHA256SUMS"
+    dl "$base/manifest.json" "$pub/manifest.json"
+    cmp -s "$dest/SHA256SUMS" "$pub/SHA256SUMS" \
+      || die "pack SHA256SUMS drifts from the published list — do not trust this pack"
+    cmp -s "$dest/manifest.json" "$pub/manifest.json" \
+      || warn "local manifest.json differs from the published copy"
+    say "fetch: sums match the published list; re-hashing every listed file"
+    cmd_fetch_verify "$dest"
+    save_config PACK_DIR "$dest"
+    return
+  fi
+
+  dl "$base/SHA256SUMS" "$dest/SHA256SUMS"
+  dl "$base/manifest.json" "$dest/manifest.json"
+
+  # Already-assembled face: weights + expected present -> verify and return.
+  if [ -f "$dest/weights.float32.bin" ] && [ -d "$dest/expected" ] && [ "$fresh" = 0 ] && [ -z "$from_dir" ]; then
+    cmd_fetch_verify "$dest" && save_config PACK_DIR "$dest"
+    return
+  fi
+
+  if [ -z "$from_dir" ]; then
+    # Volume download (resumable per volume via curl -C -).
+    local vols_dir="$dest/volumes"
+    mkdir -p "$vols_dir"
+    dl "$base/SHA256SUMS.volumes.txt" "$vols_dir/SHA256SUMS.volumes.txt"
+    local v n
+    for n in $(seq -w 0 54); do v="weights.float32.bin.$n.bin"
+      if [ "$fresh" = 1 ] || [ ! -f "$vols_dir/$v" ]; then
+        say "fetch: volume $v"
+        dl "$base/$v" "$vols_dir/$v"
+      fi
+    done
+    for n in 00 01 02 03 04; do v="expected.tar.v$n.bin"
+      if [ "$fresh" = 1 ] || [ ! -f "$vols_dir/$v" ]; then
+        say "fetch: volume $v"
+        dl "$base/$v" "$vols_dir/$v"
+      fi
+    done
+    say "fetch: verifying downloaded volumes"
+    sha_ok "$vols_dir" SHA256SUMS.volumes.txt
+  fi
+
+  if [ -n "$from_dir" ]; then
+    say "fetch: assembling from local source $from_dir"
+    resume_cat "$from_dir/weights.float32.bin" "$dest/weights.float32.bin"
+    if [ -f "$from_dir/expected.tar" ]; then
+      resume_cat "$from_dir/expected.tar" "$dest/expected.tar"
+      ( cd "$dest" && tar -xf expected.tar ) || die "tar extraction failed"
+    elif [ -d "$from_dir/expected" ]; then
+      cp -r "$from_dir/expected" "$dest/expected"
+    else
+      die "source has neither expected.tar nor expected/"
+    fi
+  else
+    say "fetch: assembling (concatenate weights volumes, then the tape)"
+    cat "$vols_dir"/weights.float32.bin.*.bin > "$dest/weights.float32.bin"
+    cat "$vols_dir"/expected.tar.v*.bin > "$dest/expected.tar"
+    say "fetch: untarring the expected tape"
+    ( cd "$dest" && tar -xf expected.tar ) || die "tar extraction failed"
+  fi
+  cmd_fetch_verify "$dest" || die "fetch: final verify FAILED"
+  save_config PACK_DIR "$dest"
+  if [ "$fresh" = 1 ] || [ -n "$from_dir" ]; then :; else
+    say "fetch: removing volumes and tape (disk reclaim; keep with --fresh)"
+    rm -f "$vols_dir"/weights.float32.bin.*.bin "$vols_dir"/expected.tar.v*.bin "$dest/expected.tar"
+  fi
+  # Fixtures ship separately; make sure they are present for the miner.
+  cmd_fetch_fixtures
+}
+
+cmd_fetch_verify() { # DIR — full SHA256SUMS check + pack.wq pin
+  local d="$1"
+  say "fetch: full verify (SHA256SUMS, every listed file)"
+  sha_ok "$d" SHA256SUMS
+  # pack.wq lives at manifest.pack.wq (top-level "pack.wq" kept as fallback)
+  local wq
+  wq="$(py -c 'import json,sys;m=json.load(open(sys.argv[1]));print(m.get("pack",{}).get("wq") or m.get("pack.wq") or "")' "$d/manifest.json" 2>/dev/null)" \
+    || die "manifest.json unreadable"
+  [ "$wq" = "$PACK_WQ" ] || die "pack digest mismatch: manifest pack.wq=$wq want=$PACK_WQ"
+  say "fetch OK: SHA256SUMS all OK; pack.wq=$wq"
+}
+
+resume_cat() { # SRC DEST — copy with byte-offset resume (local dir source)
+  local src="$1" dst="$2" have=0 total
+  total=$(stat -c %s "$src" 2>/dev/null || wc -c < "$src")
+  [ -f "$dst" ] && have=$(stat -c %s "$dst" 2>/dev/null || wc -c < "$dst")
+  if [ "$have" -gt "$total" ]; then
+    warn "$dst is larger than its source; reassembling from scratch"
+    have=0
+  fi
+  if [ "$have" -eq "$total" ]; then say "resume: $dst already complete"; return; fi
+  say "resume: $dst from byte $have of $total"
+  tail -c +"$((have + 1))" "$src" >> "$dst"
+}
+
+cmd_fetch_fixtures() { # u4-mining fixtures from the vidilab mirror
+  local u4="$VIDI_HOME/u4-mining"
+  mkdir -p "$u4"
+  say "fetch: fixtures from $LAB_PACKS/u4-mining/"
+  local f
+  for f in fixtures.json prompts.bin SHA256SUMS PROVENANCE.md; do
+    dl "$LAB_PACKS/u4-mining/$f" "$u4/$f" || warn "optional fixture file not fetched: $f"
+  done
+  sha_ok "$u4" SHA256SUMS --ignore-missing
+  save_config U4DIR "$u4"
+  say "fetch OK: fixtures -> $u4"
+}
+
+# ================================================================= wallet ===
+# wallet init [--out KEYFILE] — vidi-wallet keygen + show, config write.
+cmd_wallet() {
+  local verb="${1:-init}"; shift || true
+  [ "$verb" = "init" ] || die "wallet: unknown verb: $verb (only init is supported)"
+  local key="$VIDI_HOME/key/miner.key"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --out) key="$2"; shift 2 ;;
+      *) die "wallet: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  local wallet="${VIDI_CLI_WALLET_BIN:-$(command -v vidi-wallet || true)}"
+  [ -n "$wallet" ] || die "vidi-wallet binary not found (set VIDI_CLI_WALLET_BIN or add vidi-wallet to PATH)"
+  mkdir -p "$(dirname "$key")"
+  say "wallet: generating key $key (ML-DSA-87)"
+  "$wallet" keygen "$key" || die "keygen failed"
+  local line addr
+  line="$("$wallet" show "$key")" || die "key show failed"
+  addr="$(printf '%s\n' "$line" | sed -n 's/^address: //p' | head -1)"
+  [ -n "$addr" ] || die "could not parse address from vidi-wallet show"
+  save_config KEY_FILE "$key"
+  save_config WALLET_ADDR "$addr"
+  say "wallet OK: key $key (path only; key material never printed)"
+  say "wallet OK: address $addr"
+}
+
+# =================================================================== mine ===
+# mine [--backend B] [--foreground] — launch the miner from the saved config.
+cmd_mine() {
+  local backend="" foreground=0 pack_override="" u4_override=""
+  local extra_envs=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --backend) backend="$2"; shift 2 ;;
+      --foreground) foreground=1; shift ;;
+      --env) extra_envs+=("$2"); shift 2 ;;   # extra KEY=VALUE, e.g. VRAM knobs
+      --pack-dir) pack_override="$2"; shift 2 ;;
+      --u4-dir) u4_override="$2"; shift 2 ;;
+      *) die "mine: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  local exe="${VIDI_CLI_MINE_EXE:-$(cfg MINE_EXE "")}"
+  [ -n "$exe" ] && [ -x "$exe" ] || exe="$(find_miner_exe)"
+  local pack="$(cfg PACK_DIR "")" u4="$(cfg U4DIR "")"
+  [ -n "$pack_override" ] && pack="$pack_override"
+  [ -n "$u4_override" ] && u4="$u4_override"
+  [ -n "$pack" ] && [ -d "$pack" ] || die "no pack dir configured — run: vidi fetch"
+  [ -n "$u4" ] && [ -d "$u4" ] || warn "no fixtures dir configured (TN_U4DIR unset; the miner may exit 1)"
+  [ -n "$backend" ] || backend="$(cfg BACKEND auto)"
+  local rpc="$(cfg NODE_RPC "${VIDI_NODE_RPC:-$DEFAULT_NODE_RPC}")"
+  local pin="$(cfg NODE_PIN "${VIDI_NODE_PIN:-}")"
+  local tls=""
+  case "$rpc" in
+    127.0.0.1|localhost|*:9111) : ;;   # local/plaintext faces
+    *) tls="1"; [ -n "$pin" ] || pin="$SHIPPED_NODE_PIN" ;;
+  esac
+  local keyf="$(cfg KEY_FILE "")"
+  local pool_addr="$(cfg POOL_ADDR "")" pool_wallet="$(cfg POOL_WALLET "")"
+  if [ -n "$pool_addr" ] && [ -z "$pool_wallet" ]; then
+    die "pool addr is set but no settlement wallet — run: vidi pool join <vidi1-address>"
+  fi
+
+  mkdir -p "$VIDI_HOME"
+  rm -f "$MINE_STOP"
+  : > "$MINE_LOG"
+  local envs=( TN_PACK_DIR="$pack" TN_BACKEND="$backend"
+               TN_NODE_RPC="$rpc" TN_STOP_FILE="$MINE_STOP" )
+  [ -n "$u4" ] && envs+=( TN_U4DIR="$u4" )
+  [ -n "$tls" ]  && envs+=( TN_NODE_TLS="$tls" TN_NODE_PIN="$pin" )
+  [ -n "$keyf" ] && envs+=( TN_KEY="$keyf" )
+  [ -n "$pool_addr" ] && envs+=( TN_POOL_ADDR="$pool_addr" TN_POOL_WALLET="$pool_wallet" )
+  local e
+  for e in "${extra_envs[@]:-}"; do [ -n "$e" ] && envs+=("$e"); done
+
+  say "mine: launching $(basename "$exe") backend=$backend node=$rpc${pool_addr:+ pool=$pool_addr}"
+  # VRAM baseline for the stop-time floor check: when another miner already
+  # holds VRAM, stop judges the delta (no leak) instead of the absolute floor.
+  vram_snapshot > "$VIDI_HOME/vram.baseline" || true
+  if [ "$foreground" = 1 ]; then
+    env "${envs[@]}" "$exe" --backend "$backend"
+    return
+  fi
+  env "${envs[@]}" "$exe" --backend "$backend" >> "$MINE_LOG" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$MINE_PID"
+  disown "$pid" 2>/dev/null || true
+  # Windows face: record the box-wide miner process count (the stop verdict
+  # falls back to this when the msys pid is no longer addressable).
+  miner_count_baseline > "$VIDI_HOME/miner-count.baseline" || true
+  say "mine: pid $pid (log $MINE_LOG, stop file $MINE_STOP)"
+  # Startup face: wait for the banner / KAT lines so the caller sees proof.
+  local i line=""
+  for i in $(seq 1 180); do
+    line="$(grep -m1 -E 'M8NET|KAT|backend|FATAL|panic' "$MINE_LOG" 2>/dev/null || true)"
+    [ -n "$line" ] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  if grep -qiE 'FATAL|panic|refus' "$MINE_LOG" 2>/dev/null; then
+    tail -5 "$MINE_LOG" >&2
+    die "miner exited during startup (see $MINE_LOG)"
+  fi
+  kill -0 "$pid" 2>/dev/null || { tail -5 "$MINE_LOG" >&2; die "miner not running (see $MINE_LOG)"; }
+  [ -n "$line" ] && say "mine: startup face — $line"
+  say "mine OK: running (graceful stop: vidi stop)"
+}
+
+find_miner_exe() {
+  local c
+  for c in "${VIDI_CLI_MINE_EXE:-}" "/c/Program Files/vidi-mine/mine_8b_net.exe" \
+           "$(command -v mine_8b_net || true)"; do
+    [ -n "$c" ] && [ -x "$c" ] && { echo "$c"; return; }
+  done
+  die "miner binary not found — run: vidi install"
+}
+
+# vram_snapshot — current VRAM usage in MiB (or "?" when unavailable).
+vram_snapshot() {
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 || echo "?"
+  else
+    echo "?"
+  fi
+}
+
+# miner_count_baseline — box-wide count of miner processes (Windows ps -W;
+# other OS: pgrep count). Coexisting miners (e.g. a production seat) are part
+# of the baseline; the stop verdict waits for OUR process to be gone.
+miner_count_baseline() {
+  if is_windows; then ps -W 2>/dev/null | grep -c 'mine_8b_net' || true
+  else pgrep -c -x mine_8b_net 2>/dev/null || echo 0; fi
+}
+
+# =================================================================== stop ===
+# stop — graceful only: touch the stop sentinel, wait, check the VRAM floor.
+cmd_stop() {
+  local pid="$(cat "$MINE_PID" 2>/dev/null || true)"
+  [ -n "$pid" ] || die "no miner pid on record ($MINE_PID)"
+  kill -0 "$pid" 2>/dev/null || die "miner pid $pid is not running"
+  say "stop: touching stop file $MINE_STOP (graceful exit only)"
+  : > "$MINE_STOP"
+  local base_count
+  base_count="$(cat "$VIDI_HOME/miner-count.baseline" 2>/dev/null || echo 0)"
+  local i
+  for i in $(seq 1 300); do
+    if kill -0 "$pid" 2>/dev/null; then sleep 1; continue; fi
+    # msys pid unaddressable (new session): fall back to the box-wide count
+    local now_count
+    now_count="$(miner_count_baseline)"
+    [ "$now_count" -le "$base_count" ] 2>/dev/null && break
+    sleep 1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    die "miner pid $pid still alive after 300s of graceful stop — DO NOT hard-kill; check $MINE_LOG and report"
+  fi
+  local now_count
+  now_count="$(miner_count_baseline)"
+  if [ "$now_count" -gt "$base_count" ] 2>/dev/null; then
+    die "miner process count ${now_count} still above baseline ${base_count} after graceful stop — check $MINE_LOG and report"
+  fi
+  say "stop: pid $pid exited"
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local used base=""
+    used="$(vram_snapshot)"
+    [ -f "$VIDI_HOME/vram.baseline" ] && base="$(cat "$VIDI_HOME/vram.baseline" 2>/dev/null || true)"
+    if [ "$used" != "?" ]; then
+      if [ -n "$base" ] && [ "$base" != "?" ] && [ "$base" -gt 6000 ]; then
+        # another workload held VRAM before our start: judge OUR delta with a
+        # noise band (a coexisting miner fluctuates +-100MiB during rounds)
+        local delta=$(( used - base ))
+        if [ "$delta" -gt 6000 ]; then
+          die "VRAM leak after exit: ${used}MiB vs baseline ${base}MiB (delta ${delta}MiB) — investigate before the next run"
+        fi
+        say "stop OK: VRAM ${used}MiB (baseline ${base}MiB from a coexisting workload; delta ${delta}MiB within band)"
+      elif [ "$used" -gt 6000 ]; then
+        die "VRAM floor breached after exit: ${used}MiB > 6000MiB — investigate before the next run"
+      else
+        say "stop OK: VRAM ${used}MiB (floor 6000MiB)"
+      fi
+    else
+      warn "VRAM usage unavailable — floor not checked"
+    fi
+  else
+    warn "nvidia-smi unavailable — VRAM floor not checked"
+  fi
+  rm -f "$MINE_PID"
+  say "stop OK"
+}
+
+# =================================================================== pool ===
+# pool join <vidi1-address> [--pool HOST:PORT] — config write + TCP probe.
+cmd_pool() {
+  local verb="${1:-}"; [ -n "$verb" ] || { usage >&2; die "pool: missing verb"; }
+  shift
+  [ "$verb" = "join" ] || die "pool: unknown verb: $verb (only join is supported)"
+  local addr="${1:-}"; shift || true
+  [ -n "$addr" ] || die "pool join: missing <vidi1-address>"
+  local pool="${VIDI_POOL:-$DEFAULT_POOL}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pool) pool="$2"; shift 2 ;;
+      *) die "pool join: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  case "$pool" in *:*) ;; *) die "pool must be host:port (got: $pool)" ;; esac
+  local host="${pool%:*}" port="${pool##*:}"
+  say "pool: probing $pool"
+  if timeout 5 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null; then
+    say "pool: TCP probe OK — $host:$port reachable"
+  else
+    die "pool probe FAILED — $host:$port unreachable"
+  fi
+  # The pool hello wants the settlement wallet as hex: the vidi1 display
+  # form IS that hex ("vidi" + "1" + 66 lowercase hex of the 33-byte
+  # address, no checksum) — vidi-wallet show and miner --print-pk agree.
+  local wallet_hex
+  case "$addr" in
+    vidi1*) wallet_hex="${addr#vidi1}" ;;
+    *) wallet_hex="$addr" ;;
+  esac
+  if ! printf '%s' "$wallet_hex" | grep -qE '^[0-9a-f]{66}$'; then
+    die "pool join: wallet must be vidi1… (66-hex data part) or raw 66-hex, got: $addr"
+  fi
+  save_config POOL_ADDR "$pool"
+  save_config POOL_WALLET "$wallet_hex"
+  save_config POOL_WALLET_VIDI1 "$addr"
+  say "pool OK: TN_POOL_ADDR=$pool"
+  say "pool OK: TN_POOL_WALLET=$wallet_hex (from $addr)"
+  say "pool: next 'vidi mine' runs in pool mode"
+}
+
+# =================================================================== chain ===
+# chain <tool> [key=value ...] — one-shot stdio JSON-RPC against vidi-mcp.
+cmd_chain() {
+  local tool="${1:-}"; [ -n "$tool" ] || { usage >&2; die "chain: missing <tool>"; }
+  shift
+  case " $CHAIN_TOOLS " in *" $tool "*) ;; *) die "chain: unknown tool: $tool (one of: $CHAIN_TOOLS)" ;; esac
+  local mcp="${VIDI_CLI_MCP_BIN:-$(command -v vidi-mcp || true)}"
+  [ -n "$mcp" ] || die "vidi-mcp binary not found (set VIDI_CLI_MCP_BIN or add vidi-mcp to PATH)"
+  # arguments: key=value pairs become a flat string-JSON object
+  local args="{}" k v
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      *=*) k="${1%%=*}"; v="${1#*=}"; args="$(printf '%s' "$args" | json_put "$k" "$v")"; shift ;;
+      *) die "chain: argument must be key=value (got: $1)" ;;
+    esac
+  done
+  local req
+  req="$(py - "$tool" "$args" <<'PY'
+import json,sys
+tool,args=sys.argv[1],json.loads(sys.argv[2])
+print(json.dumps({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"vidi","version":"0.1.0"}}}))
+print(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"}))
+print(json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}))
+PY
+)"
+  local raw
+  raw="$(printf '%s\n' "$req" | "$mcp" 2>/dev/null)" || die "vidi-mcp call failed (check MCP_INDEX / MCP_NODE_RPC)"
+  # The response carrying id 1 is the tools/call answer; extract text blocks.
+  VIDI_CHAIN_RAW="$raw" VIDI_CHAIN_TOOL="$tool" py <<'PY'
+import json, os, sys
+raw = os.environ["VIDI_CHAIN_RAW"]
+tool = os.environ["VIDI_CHAIN_TOOL"]
+result = None
+for line in raw.splitlines():
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(msg, dict) and msg.get("id") == 1:
+        result = msg
+        break
+if result is None:
+    sys.stderr.write("vidi: no response for tools/call\n")
+    sys.exit(1)
+if "error" in result:
+    sys.stderr.write("vidi: chain %s error: %s\n" % (tool, json.dumps(result["error"])))
+    sys.exit(1)
+for blk in result.get("result", {}).get("content", []):
+    if blk.get("type") == "text":
+        sys.stdout.write(blk.get("text", ""))
+        sys.stdout.write("\n")
+PY
+}
+
+json_put() { py - "$1" "$2" <<'PY'
+import json,sys
+print(json.dumps({**json.loads(sys.stdin.read() or "{}"), sys.argv[1]: sys.argv[2]}))
+PY
+}
+
+# ================================================================= status ===
+cmd_status() {
+  say "state dir: $VIDI_HOME"
+  if [ -f "$CONFIG" ]; then
+    say "config ($CONFIG):"
+    grep -vE '^(KEY_FILE)=' "$CONFIG" | sed 's/^/  /' || true
+    grep -E '^KEY_FILE=' "$CONFIG" | sed 's/^/  /' || true
+  else
+    say "config: none yet (run install / fetch / wallet init)"
+  fi
+  local pid="$(cat "$MINE_PID" 2>/dev/null || true)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    say "miner: running (pid $pid)"
+    [ -f "$MINE_LOG" ] && { say "last log line:"; tail -1 "$MINE_LOG" | sed 's/^/  /'; }
+  else
+    say "miner: not running"
+  fi
+}
+
+# ============================================================== bootstrap ===
+# bootstrap [--from URL|PATH] [--add-path]
+# One-line install face: `curl -fsSL <url>/vidi-cli | bash` (no args, stdin
+# piped) or explicit `vidi bootstrap --from <path>`. Downloads the
+# canonical vidi from the source base, checks it against the published
+# vidi-cli.sha256 (fail-closed: missing manifest or a byte mismatch both
+# refuse the install), installs into ~/.local/bin and smoke-tests it.
+cmd_bootstrap() {
+  local from="${VIDI_BOOTSTRAP_FROM:-$BOOTSTRAP_URL}" add_path=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) from="$2"; shift 2 ;;
+      --add-path) add_path=1; shift ;;
+      *) die "bootstrap: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  [ -n "$from" ] || die "bootstrap: no source — pass --from <url-or-path> (the published URL lands with the release window)"
+  need sha256sum
+  local src_is_url
+  case "$from" in http://*|https://*|file://*) src_is_url=1 ;; *) src_is_url=0 ;; esac
+  local stage_dir="$VIDI_HOME/bin/.stage"
+  rm -rf "$stage_dir"; mkdir -p "$stage_dir"
+  local stage="$stage_dir/vidi-cli"
+  if [ "$src_is_url" = 1 ]; then
+    local base="${from%/*}"
+    say "bootstrap: downloading the vidi-cli release file + vidi-cli.sha256 from $base/"
+    dl "$from" "$stage"
+    dl "$base/vidi-cli.sha256" "$stage_dir/vidi-cli.sha256"
+  else
+    local src="${from#file://}"
+    [ -f "$src" ] || die "bootstrap: source not found: $src"
+    say "bootstrap: staging from $src"
+    cp "$src" "$stage"
+    # fail-closed: a sibling <src>.sha256 is the published manifest; an
+    # explicit VIDI_BOOTSTRAP_MANIFEST also works. No manifest, no install.
+    if [ -n "${VIDI_BOOTSTRAP_MANIFEST:-}" ]; then
+      cp "$VIDI_BOOTSTRAP_MANIFEST" "$stage_dir/vidi-cli.sha256"
+    elif [ -f "$src.sha256" ]; then
+      cp "$src.sha256" "$stage_dir/vidi-cli.sha256"
+    else
+      die "bootstrap: no vidi-cli.sha256 manifest next to $src — refusing (fail-closed)"
+    fi
+  fi
+  # The manifest must name the staged bytes exactly; any tampered byte dies.
+  ( cd "$stage_dir" && sha256sum -c vidi-cli.sha256 >/dev/null ) \
+    || die "bootstrap: checksum check FAILED against vidi-cli.sha256 — refusing the install"
+  say "bootstrap: sha256 OK against the published manifest"
+  local dst_dir="$HOME/.local/bin"
+  mkdir -p "$dst_dir"
+  mv -f "$stage" "$dst_dir/vidi"
+  chmod +x "$dst_dir/vidi"
+  say "bootstrap: installed $dst_dir/vidi"
+  case ":$PATH:" in
+    *":$dst_dir:"*) : ;;
+    *)
+      if [ "$add_path" = 1 ] && is_windows; then
+        # User-PATH write with a full trace (previous PATH logged first so
+        # the change is one command reversible)
+        mkdir -p "$VIDI_HOME"
+        py - "$dst_dir" "$PATH_LOG" <<'PY'
+import os, sys
+dst, log = sys.argv[1], sys.argv[2]
+win_dst = os.path.abspath(dst)
+cur = os.environ.get("PATH", "")
+if win_dst.lower() in [p.lower() for p in cur.split(";")]:
+    sys.exit(0)
+prev = os.environ.get("VIDI_PATH_BEFORE", "")
+import subprocess
+r = subprocess.run(["powershell", "-NoProfile", "-Command",
+    "[Environment]::GetEnvironmentVariable('Path','User')"], capture_output=True, text=True)
+user_path = r.stdout.strip()
+with open(log, "a", encoding="utf-8") as f:
+    f.write("---\nadd " + win_dst + "\nprevious-user-path:\n" + user_path + "\n")
+newp = (user_path.rstrip(";") + ";" if user_path else "") + win_dst
+subprocess.run(["powershell", "-NoProfile", "-Command",
+    "[Environment]::SetEnvironmentVariable('Path', $args[0], 'User')", newp], check=True)
+print("vidi: PATH: user PATH extended with " + win_dst)
+PY
+        say "bootstrap: previous user PATH recorded in $PATH_LOG (restore = copy it back with [Environment]::SetEnvironmentVariable)"
+      else
+        say "bootstrap: PATH guidance — add this line to your shell profile:"
+        say "  export PATH=\"$dst_dir:\$PATH\""
+        say "bootstrap: (Windows auto-add available: vidi bootstrap --add-path, traced in $PATH_LOG)"
+      fi
+      ;;
+  esac
+  local ver
+  ver="$("$dst_dir/vidi" version)" || die "bootstrap smoke failed: installed copy does not run"
+  say "bootstrap OK: $ver (state dir $VIDI_HOME — works from any cwd)"
+}
+
+# =============================================================== uninstall ===
+# uninstall [--purge] [--yes]
+# Removes the installed CLI and its config. Pack, fixtures and the wallet key
+# are DATA: kept unless --purge (which asks for confirmation). Prints exactly
+# what remains and where.
+cmd_uninstall() {
+  local purge=0 yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --purge) purge=1; shift ;;
+      --yes) yes=1; shift ;;
+      *) die "uninstall: unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  load_config
+  # Stop a running miner first — never delete state under a live process.
+  if [ -f "$MINE_PID" ] && kill -0 "$(cat "$MINE_PID" 2>/dev/null)" 2>/dev/null; then
+    say "uninstall: miner is running — graceful stop first"
+    cmd_stop
+  fi
+  # The CLI copy: the installed face and/or this running file (a repo
+  # checkout is NOT removed — only the installed ~/.local/bin copy is).
+  if [ -f "$CLI_BIN" ]; then
+    rm -f "$CLI_BIN" 2>/dev/null && say "uninstall: removed $CLI_BIN" \
+      || say "uninstall: could not remove $CLI_BIN (in use) — delete it after closing this session"
+  else
+    say "uninstall: no installed copy at $CLI_BIN"
+  fi
+  # Old command-name installs (the CLI used to install as "vidi-cli")
+  if [ -f "$HOME/.local/bin/vidi-cli" ]; then
+    say "uninstall: old-name copy found at $HOME/.local/bin/vidi-cli — remove it: rm -f $HOME/.local/bin/vidi-cli"
+  fi
+  if [ -f "$CONFIG" ]; then
+    rm -f "$CONFIG" && say "uninstall: removed $CONFIG"
+  fi
+  rm -f "$MINE_PID" "$MINE_STOP" 2>/dev/null || true
+  # Data faces — kept by default, purged on request.
+  local leftovers=()
+  local pack="$(cfg PACK_DIR "")" u4="$(cfg U4DIR "")" keyf="$(cfg KEY_FILE "")"
+  if [ "$purge" = 1 ]; then
+    if [ "$yes" != 1 ]; then
+      printf 'vidi: --purge deletes PACK DIR, FIXTURES and the WALLET KEY permanently.\n' >&2
+      printf 'vidi: type PURGE to confirm: ' >&2
+      local ans; IFS= read -r ans </dev/tty || ans=""
+      [ "$ans" = "PURGE" ] || die "uninstall: purge not confirmed — data kept"
+    fi
+    [ -n "$keyf" ] && [ -f "$keyf" ] && rm -f "$keyf" && say "uninstall: purged key $keyf"
+    [ -n "$u4" ] && [ -d "$u4" ] && rm -rf "$u4" && say "uninstall: purged fixtures $u4"
+    [ -n "$pack" ] && [ -d "$pack" ] && rm -rf "$pack" && say "uninstall: purged pack $pack"
+    rm -rf "$VIDI_HOME" && say "uninstall: purged state dir $VIDI_HOME"
+    say "uninstall OK: purge complete — nothing remains under $HOME/.vidi or $HOME/.vidicli"
+  else
+    [ -n "$keyf" ] && [ -e "$keyf" ] && leftovers+=("wallet key: $keyf")
+    [ -n "$u4" ] && [ -d "$u4" ] && leftovers+=("fixtures: $u4")
+    [ -n "$pack" ] && [ -d "$pack" ] && leftovers+=("weight pack: $pack")
+    [ -d "$VIDI_HOME" ] && leftovers+=("state dir (logs/bin): $VIDI_HOME")
+    if [ ${#leftovers[@]} -gt 0 ]; then
+      say "uninstall OK — kept (data is not deleted without --purge):"
+      local l; for l in "${leftovers[@]}"; do say "  $l"; done
+    else
+      say "uninstall OK — nothing remains"
+    fi
+    say "uninstall: full wipe = vidi uninstall --purge (asks to confirm)"
+  fi
+}
+
+# =================================================================== main ===
+migrate_old_config
+# The piped one-liner (`curl -fsSL <url>/vidi-cli | bash`) runs with no args
+# and stdin already consumed by the interpreter — that face IS bootstrap.
+if [ $# -eq 0 ] && [ ! -t 0 ]; then
+  cmd_bootstrap
+else
+  case "${1:-help}" in
+    install)   shift; cmd_install "$@" ;;
+    fetch)     shift; cmd_fetch "$@" ;;
+    wallet)    shift; cmd_wallet "$@" ;;
+    mine)      shift; cmd_mine "$@" ;;
+    stop)      shift; cmd_stop "$@" ;;
+    pool)      shift; cmd_pool "$@" ;;
+    chain)     shift; cmd_chain "$@" ;;
+    bootstrap) shift; cmd_bootstrap "$@" ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
+    status)    shift; cmd_status "$@" ;;
+    version|--version|-V) echo "vidi $VERSION" ;;
+    help|-h|--help|"") usage ;;
+    *) usage >&2; die "unknown verb: $1" ;;
+  esac
+fi
