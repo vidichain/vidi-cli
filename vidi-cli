@@ -4,7 +4,8 @@
 # A thin wrapper over the published VIDI artifacts. It downloads and verifies
 # the miner release, fetches and verifies the weight pack (resumable), creates
 # a wallet key, runs the miner solo or against a pool, and queries the chain
-# through the read-only vidi-mcp face. It never edits a config file by hand:
+# through read-only faces it dials directly (pinned-TLS node RPC + chain
+# index HTTP; no helper binary). It never edits a config file by hand:
 # every verb reads and writes the same config.env that vidi itself owns.
 #
 # Conventions:
@@ -18,21 +19,22 @@
 #     never a hard kill; after a stop the VRAM floor is checked loudly
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0" # 0.2.0: native chain faces (node RPC + index HTTP) — vidi-mcp shim removed
 MINE_REPO="vidichain/vidi-mine"
 MODELS_REPO="vidichain/vidi-models"
 PACK_TAG="pack-qwen3-8b-n388-v1"
 PACK_WQ="c486cd1d62994d07"          # manifest pack.wq of the pinned pack
 DEFAULT_RELEASE="v0.3.6"
-# Pinned TLS node face (same published default as vidi-mcp): seed0-direct
-# with the shipped cert fingerprint. mine.vidichain.com round-robins three
-# seeds with per-seed certificates, so a single-pin face points at seed0.
+# Pinned TLS node face: seed0-direct with the shipped cert fingerprint.
+# mine.vidichain.com round-robins three seeds with per-seed certificates, so
+# a single-pin face points at seed0.
 DEFAULT_NODE_RPC="seed0-direct.vidichain.com:9211"
 LOCAL_NODE_RPC="127.0.0.1:9211"
-SHIPPED_NODE_PIN="7160bc1e0de91079" # shipped TLS pin face (vidi-mcp upstream.rs)
+SHIPPED_NODE_PIN="7160bc1e0de91079" # shipped TLS pin (sha256 of the peer cert DER, first 16 hex)
 DEFAULT_POOL="mine.vidichain.com:9211"
 LAB_PACKS="https://vidilab.vidichain.com/packs"
-CHAIN_TOOLS="chain_tip miner_count escrow_summary verify_committee supply_snapshot chain_activity mining_guide"
+DEFAULT_INDEX="127.0.0.1:9141"      # chain index HTTP face (localhost-only; tunnel for remote use)
+CHAIN_FACES="tip status miners stats escrow verify guide"
 
 VIDI_HOME="${VIDI_HOME:-$HOME/.vidi}"
 CONFIG="$VIDI_HOME/config.env"
@@ -147,18 +149,25 @@ Wallet:
                                            encrypted keystore), print its address
 
 Chain:
-  vidi chain                              one-screen chain overview (tip/miners/supply/
-                                           committee/escrow/activity)
-  vidi chain <tool> [key=value ...]       query one read-only face
+  vidi chain                              one-screen chain overview (tip/status/miners/
+                                           stats/escrow/verify)
+  vidi chain tip|status|miners|stats|escrow|verify [--json]
+                                           query one read-only face (--json prints the
+                                           raw upstream payload)
+  vidi chain guide [stage] [--platform P] [--gpu G] [--json]
+                                           mining guide slices from the canonical
+                                           MINING.md (embedded; no network)
 
-  chain tools: chain_tip miner_count escrow_summary verify_committee
-               supply_snapshot chain_activity mining_guide
+  faces: tip (pinned-TLS node RPC); status miners stats escrow verify
+         (chain index HTTP); guide (stages: overview|prereq|install|
+         configure|start|troubleshoot|all; platform: windows|linux|wsl|auto;
+         gpu: nvidia|cpu|auto)
 
 Tool:
   vidi bootstrap [--from URL|PATH] [--add-path]
                                            install vidi itself (the
                                            `curl -fsSL <url>/vidi-cli | bash` face)
-  vidi upgrade [--check] [--rollback COMPONENT] [--resume] [cli|mine|wallet|pack|mcp]
+  vidi upgrade [--check] [--rollback COMPONENT] [--resume] [cli|mine|wallet|pack]
                                            update installed components (same pinned
                                            release faces; .bak rollback)
   vidi uninstall [--purge] [--yes]        remove the CLI + config (data kept without
@@ -171,9 +180,9 @@ Deprecated flat aliases (still working, prefer the grouped forms):
   stop    -> miner stop       pool  -> miner pool
 
 Environment (all optional): VIDI_HOME (state dir, default ~/.vidi),
-VIDI_RELEASE, VIDI_NODE_RPC, VIDI_NODE_PIN, VIDI_POOL, VIDI_CLI_MINE_EXE,
-VIDI_CLI_WALLET_BIN, VIDI_CLI_MCP_BIN, VIDI_BOOTSTRAP_FROM,
-VIDI_BOOTSTRAP_MANIFEST, MCP_INDEX, MCP_NODE_RPC, MCP_NODE_PIN.
+VIDI_RELEASE, VIDI_NODE_RPC, VIDI_NODE_PIN, VIDI_INDEX, VIDI_POOL,
+VIDI_CLI_MINE_EXE, VIDI_CLI_WALLET_BIN, VIDI_BOOTSTRAP_FROM,
+VIDI_BOOTSTRAP_MANIFEST.
 
 The miner release, the weight pack and the chain faces are checked against
 published SHA256SUMS before anything is trusted. Stop is graceful only.
@@ -673,66 +682,814 @@ cmd_pool() {
 }
 
 # =================================================================== chain ===
-# chain <tool> [key=value ...] — one-shot stdio JSON-RPC against vidi-mcp.
-cmd_chain() {
-  local tool="${1:-}"; [ -n "$tool" ] || { usage >&2; die "chain: missing <tool>"; }
-  shift
-  case " $CHAIN_TOOLS " in *" $tool "*) ;; *) die "chain: unknown tool: $tool (one of: $CHAIN_TOOLS)" ;; esac
-  local mcp="${VIDI_CLI_MCP_BIN:-$(command -v vidi-mcp || true)}"
-  [ -n "$mcp" ] || die "vidi-mcp binary not found (set VIDI_CLI_MCP_BIN or add vidi-mcp to PATH)"
-  # arguments: key=value pairs become a flat string-JSON object
-  local args="{}" k v
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      *=*) k="${1%%=*}"; v="${1#*=}"; args="$(printf '%s' "$args" | json_put "$k" "$v")"; shift ;;
-      *) die "chain: argument must be key=value (got: $1)" ;;
-    esac
-  done
-  local req
-  req="$(py - "$tool" "$args" <<'PY'
-import json,sys
-tool,args=sys.argv[1],json.loads(sys.argv[2])
-print(json.dumps({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"vidi","version":"0.1.0"}}}))
-print(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"}))
-print(json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}))
-PY
-)"
-  local raw
-  raw="$(printf '%s\n' "$req" | "$mcp" 2>/dev/null)" || die "vidi-mcp call failed (check MCP_INDEX / MCP_NODE_RPC)"
-  # The response carrying id 1 is the tools/call answer; extract text blocks.
-  VIDI_CHAIN_RAW="$raw" VIDI_CHAIN_TOOL="$tool" py <<'PY'
+# Native read-only chain faces — dialed directly, no helper binary, no MCP
+# protocol:
+#   tip     node TLS RPC {"tip":null}     pinned TLS newline-JSON, one line
+#   status  index GET /activity           chain activity window
+#   miners  index GET /miners             distinct miners + top rows
+#   stats   index GET /stats              supply snapshot (atoms)
+#   escrow  index GET /escrow-detail      pending escrow rows
+#   verify  index GET /verify             verifier committee ledger
+#   guide   canonical MINING.md slices    embedded below, no network
+#
+# Node face: the TLS pin list IS the trust anchor — sha256 over the full
+# peer cert DER, first 16 hex, the same pin format the miner uses. A
+# non-pinned cert is a typed refusal; there is never a plaintext fallback;
+# an empty pin refuses to dial (fail-closed — this is not the test network).
+#   Env: VIDI_NODE_RPC (default seed0-direct.vidichain.com:9211),
+#        VIDI_NODE_PIN (default SHIPPED_NODE_PIN).
+# Index face: plain HTTP GET, one short request per face. The chain index
+# serves a localhost-only face, so remote use needs a tunnel.
+#   Env: VIDI_INDEX (default 127.0.0.1:9141; the legacy MCP_INDEX name still
+#        works with a deprecation warning).
+index_addr() {
+  if [ -n "${VIDI_INDEX:-}" ]; then printf '%s' "$VIDI_INDEX"
+  elif [ -n "${MCP_INDEX:-}" ]; then
+    warn "MCP_INDEX is the legacy name — prefer VIDI_INDEX"
+    printf '%s' "$MCP_INDEX"
+  else
+    printf '%s' "$DEFAULT_INDEX"
+  fi
+}
+
+# node_rpc REQUEST — one pinned-TLS newline-JSON round trip; prints the
+# reply. Two short connections: one to pin the peer certificate, one for
+# the query.
+node_rpc() {
+  local addr="${VIDI_NODE_RPC:-$DEFAULT_NODE_RPC}" pin="${VIDI_NODE_PIN:-$SHIPPED_NODE_PIN}" got rep
+  need openssl; need sha256sum
+  [ -n "$pin" ] || die "node $addr: pin is empty — refusing to dial unpinned (fail-closed; set VIDI_NODE_PIN)"
+  got="$(timeout 10 openssl s_client -connect "$addr" -showcerts </dev/null 2>/dev/null \
+        | openssl x509 -outform DER 2>/dev/null | sha256sum)" || got=""
+  got="$(printf '%s' "$got" | cut -c1-16)"
+  [ -n "$got" ] || die "node $addr: TLS handshake failed (no peer certificate)"
+  [ "$got" = "$pin" ] || die "node $addr: TLS pin refused — peer cert fingerprint $got is not the pinned $pin"
+  rep="$(printf '%s\n' "$1" | timeout 15 openssl s_client -quiet -connect "$addr" 2>/dev/null || true)"
+  rep="$(printf '%s\n' "$rep" | sed -n 's/^\({.*}\)$/\1/p' | head -1)"
+  [ -n "$rep" ] || die "node $addr: no JSON reply line (node down or wrong face?)"
+  printf '%s' "$rep"
+}
+
+# index_get PATH — GET http://$VIDI_INDEX/<path>; prints the JSON body.
+# Path whitelist mirrors the upstream face: [A-Za-z0-9_-] only, so nothing
+# can smuggle extra HTTP request lines.
+index_get() {
+  local path="$1" addr rep
+  addr="$(index_addr)"
+  need curl
+  case "$path" in
+    ""|*[!A-Za-z0-9_-]*) die "index: bad path: $path" ;;
+  esac
+  rep="$(curl -fsS -m 8 -H 'Accept: application/json' "http://$addr/$path" || true)"
+  [ -n "$rep" ] || die "index $addr/$path: no answer (the index face is localhost-only — tunnel it or set VIDI_INDEX)"
+  printf '%s' "$rep"
+}
+
+# chain_emit FACE RAW JSONFLAG — validate the upstream shape field-by-field
+# (typed refusal on drift, never a zero-default), then print: JSONFLAG=1
+# passes the raw upstream payload through; otherwise a human line set.
+chain_emit() {
+  VIDI_CE_FACE="$1" VIDI_CE_RAW="$2" VIDI_CE_JSON="$3" py <<'PY'
 import json, os, sys
-raw = os.environ["VIDI_CHAIN_RAW"]
-tool = os.environ["VIDI_CHAIN_TOOL"]
-result = None
-for line in raw.splitlines():
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    if isinstance(msg, dict) and msg.get("id") == 1:
-        result = msg
-        break
-if result is None:
-    sys.stderr.write("vidi: no response for tools/call\n")
-    sys.exit(1)
-if "error" in result:
-    sys.stderr.write("vidi: chain %s error: %s\n" % (tool, json.dumps(result["error"])))
-    sys.exit(1)
-for blk in result.get("result", {}).get("content", []):
-    if blk.get("type") == "text":
-        sys.stdout.write(blk.get("text", ""))
-        sys.stdout.write("\n")
+face = os.environ["VIDI_CE_FACE"]; raw = os.environ["VIDI_CE_RAW"]
+as_json = os.environ["VIDI_CE_JSON"] == "1"
+
+def err(m):
+    sys.stderr.write("vidi: chain %s: %s\n" % (face, m)); sys.exit(1)
+
+def obj(v, path):
+    if not isinstance(v, dict): err("%s is not an object" % path)
+    return v
+
+def u64(v, path):
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        err("field %s is not u64" % path)
+    return v
+
+def u64_at(o, key, path): return u64(o.get(key), path)
+
+def str_at(o, key, path):
+    v = o.get(key)
+    if not isinstance(v, str): err("field %s is not string" % path)
+    return v
+
+def bool_at(o, key, path):
+    v = o.get(key)
+    if not isinstance(v, bool): err("field %s is not bool" % path)
+    return v
+
+def arr_at(o, key, path):
+    v = o.get(key)
+    if not isinstance(v, list): err("field %s is not array" % path)
+    return v
+
+try:
+    root = json.loads(raw)
+except ValueError:
+    err("reply is not JSON")
+root = obj(root, "root")
+
+if face == "tip":
+    t = obj(root.get("tip"), "tip")
+    height, h = u64_at(t, "height", "tip.height"), str_at(t, "hash", "tip.hash")
+    if as_json: print(raw.strip())
+    else: print("chain tip: height %d  hash %s" % (height, h))
+elif face == "miners":
+    m = obj(root.get("miners_r"), "miners_r")
+    n = u64_at(m, "n", "miners_r.n")
+    top = []
+    for i, row in enumerate(arr_at(m, "top", "miners_r.top")):
+        r = obj(row, "miners_r.top[%d]" % i)
+        top.append((str_at(r, "addr", "miners_r.top[%d].addr" % i),
+                    u64_at(r, "blocks", "miners_r.top[%d].blocks" % i),
+                    u64_at(r, "mined", "miners_r.top[%d].mined" % i)))
+    if as_json:
+        print(raw.strip())
+    else:
+        print("miners: %d distinct addresses (top %d by blocks mined)" % (n, min(len(top), 10)))
+        for i, (a, b, mi) in enumerate(top[:10], 1):
+            print("  %2d. %s  blocks=%d mined=%d" % (i, a, b, mi))
+elif face == "status":
+    a = obj(root.get("activity_r"), "activity_r")
+    keys = ("tip", "mined_active_100", "mined_active_1000", "tx_active_100",
+            "tx_active_1000", "verify_active_100", "verify_active_1000",
+            "miners_total", "verifiers_total", "wallets_total")
+    v = {k: u64_at(a, k, "activity_r." + k) for k in keys}
+    if as_json:
+        print(raw.strip())
+    else:
+        print("activity at tip %(tip)d: mined %(mined_active_100)d/%(mined_active_1000)d, "
+              "tx %(tx_active_100)d/%(tx_active_1000)d, verify %(verify_active_100)d/%(verify_active_1000)d "
+              "(100/1000-block windows)" % v)
+        print("  miners %(miners_total)d, verifiers %(verifiers_total)d, wallets %(wallets_total)d" % v)
+elif face == "stats":
+    s = obj(root.get("stats_r"), "stats_r")
+    keys = ("tip", "blocks", "miners", "txs", "supply_miner", "supply_stake",
+            "escrow_outstanding", "escrow_claimed", "escrow_burned", "fee_burned_total")
+    v = {k: u64_at(s, k, "stats_r." + k) for k in keys}
+    if as_json:
+        print(raw.strip())
+    else:
+        print("supply snapshot (atoms): miner %(supply_miner)d + stake %(supply_stake)d" % v)
+        print("  tip %(tip)d, blocks %(blocks)d, miners %(miners)d, txs %(txs)d" % v)
+        print("  escrow: outstanding %(escrow_outstanding)d, claimed %(escrow_claimed)d, "
+              "burned %(escrow_burned)d; fees burned %(fee_burned_total)d" % v)
+elif face == "escrow":
+    e = obj(root.get("escrow_r"), "escrow_r")
+    out = u64_at(e, "outstanding", "escrow_r.outstanding")
+    tip = u64_at(e, "tip", "escrow_r.tip")
+    rows = []
+    for i, row in enumerate(arr_at(e, "rows", "escrow_r.rows")):
+        r = obj(row, "escrow_r.rows[%d]" % i)
+        for j, x in enumerate(arr_at(r, "heights", "escrow_r.rows[%d].heights" % i)):
+            u64(x, "escrow_r.rows[%d].heights[%d]" % (i, j))
+        rows.append((str_at(r, "addr", "escrow_r.rows[%d].addr" % i),
+                     u64_at(r, "n", "escrow_r.rows[%d].n" % i),
+                     u64_at(r, "oldest", "escrow_r.rows[%d].oldest" % i),
+                     u64_at(r, "total", "escrow_r.rows[%d].total" % i)))
+    if as_json:
+        print(raw.strip())
+    else:
+        print("escrow: outstanding %d atoms at tip %d, %d pending row(s)" % (out, tip, len(rows)))
+        for a, nn, ol, tt in rows[:20]:
+            print("  %s  n=%d oldest=%d total=%d" % (a, nn, ol, tt))
+        if len(rows) > 20:
+            print("  ... %d more rows (--json for the full payload)" % (len(rows) - 20))
+elif face == "verify":
+    v = obj(root.get("verify_r"), "verify_r")
+    totals = {k: u64_at(v, k, "verify_r." + k) for k in
+              ("budget_total", "paid_total", "burned_total", "slashed_total",
+               "challenger_rewards_total", "floor_remainder_total", "blocks_verifier")}
+    gate = obj(v.get("gate"), "verify_r.gate")
+    g = {"activation_height": u64_at(gate, "activation_height", "verify_r.gate.activation_height"),
+         "active_on_chain": bool_at(gate, "active_on_chain", "verify_r.gate.active_on_chain"),
+         "min_lock": u64_at(gate, "min_lock", "verify_r.gate.min_lock")}
+    note = str_at(v, "note", "verify_r.note")
+    accounts = []
+    for i, row in enumerate(arr_at(v, "accounts", "verify_r.accounts")):
+        a = obj(row, "verify_r.accounts[%d]" % i)
+        accounts.append((str_at(a, "addr", "verify_r.accounts[%d].addr" % i),
+                         u64_at(a, "work_total", "verify_r.accounts[%d].work_total" % i),
+                         u64_at(a, "blocks_paid", "verify_r.accounts[%d].blocks_paid" % i),
+                         u64_at(a, "paid_total", "verify_r.accounts[%d].paid_total" % i),
+                         u64_at(a, "blocks_non_compliant", "verify_r.accounts[%d].blocks_non_compliant" % i)))
+    if as_json:
+        print(raw.strip())
+    else:
+        print("verify committee (atoms): budget %(budget_total)d, paid %(paid_total)d, "
+              "burned %(burned_total)d, slashed %(slashed_total)d" % totals)
+        print("  challenger rewards %(challenger_rewards_total)d, floor remainder %(floor_remainder_total)d, "
+              "verifier blocks %(blocks_verifier)d" % totals)
+        print("  gate: active=%s activation_height=%d min_lock=%d"
+              % ("yes" if g["active_on_chain"] else "no", g["activation_height"], g["min_lock"]))
+        print("  note: %s" % note)
+        print("  accounts (%d of %d shown; --json for the full payload):" % (min(len(accounts), 10), len(accounts)))
+        for a, w, bp, pt, bnc in accounts[:10]:
+            print("    %s  work=%d blocks_paid=%d paid=%d non_compliant=%d" % (a, w, bp, pt, bnc))
+else:
+    err("unknown face")
 PY
 }
 
-json_put() { py - "$1" "$2" <<'PY'
-import json,sys
-print(json.dumps({**json.loads(sys.stdin.read() or "{}"), sys.argv[1]: sys.argv[2]}))
+# chain_query FACE JSONFLAG — fetch the upstream payload for one face.
+chain_query() {
+  local face="$1" json="$2" raw
+  case "$face" in
+    tip)    raw="$(node_rpc '{"tip":null}')" ;;
+    status) raw="$(index_get activity)" ;;
+    miners) raw="$(index_get miners)" ;;
+    stats)  raw="$(index_get stats)" ;;
+    escrow) raw="$(index_get escrow-detail)" ;;
+    verify) raw="$(index_get verify)" ;;
+    *) die "chain: unknown face: $face" ;;
+  esac
+  chain_emit "$face" "$raw" "$json"
+}
+
+# ---------------- mining guide: canonical slices (embedded, no network) ----
+# The canonical guide (the vidi-mine docs/MINING.md blob) is embedded below
+# byte-exact and pinned: sha256 over the embedded text must equal
+# MINING_GUIDE_SHA16 or the face refuses (fail-closed). Embedded — not
+# fetched — because this CLI ships as a single file and every other download
+# face here rides a published checksum manifest that a raw fetch cannot
+# offer. Slicing: six stages map to fixed heading prefixes; platform-
+# dependent stages (install/configure/start) degrade to the overview when
+# platform/gpu are unknown and to fixed typed lines for wsl and cpu-only
+# machines; a segment above the cap is refused, never truncated.
+MINING_GUIDE_SHA16="f9e6aeb0fbdc8173" # sha256(canonical MINING.md), first 16 hex
+SEGMENT_CAP_BYTES=16384
+
+mining_guide_text() {
+  cat <<'VIDI_MINING_GUIDE_EOF_V1'
+# Mining VIDI — a field guide
+
+From a cold machine to a running miner: install, verify, configure, run,
+stop, and fix. Everything here is checked against the code in this
+repository; the parts where defaults do not line up are called out instead
+of hidden.
+
+> **Mine on the level. AI work, human vidi.**
+
+## 0. Status before you start
+
+- **Mainnet is live — genesis 2026-12-17 12:00 UTC.** The network you can
+  join today is mainnet.
+- **The weight pack is not in git and is not in the installer.** It is a
+  release artifact of tens of gigabytes: the 60 volume files (55 weight
+  volumes plus 5 expected-tape shards) live on the
+  GitHub release
+  [pack-qwen3-8b-n388-v1](https://github.com/vidichain/vidi-models/releases/tag/pack-qwen3-8b-n388-v1)
+  of [`vidi-models`](https://github.com/vidichain/vidi-models), and the
+  per-volume `SHA256SUMS`, the full `SHA256SUMS` and the pack
+  `manifest.json` are mirrored at
+  [vidilab.vidichain.com/packs/](https://vidilab.vidichain.com/packs/) —
+  run `sha256sum -c SHA256SUMS.volumes.txt` and every volume must report
+  OK. The on-chain anchor for the `SHA256SUMS` digest ships with the
+  launch announcement. Do not trust a pack from anywhere else.
+- **Release v0.3.2 of this miner is published** with a Windows MSI
+  (`vidi-mine-0.3.2-x64.msi`), a Debian package
+  (`vidi-mine_0.3.2-1_amd64.deb`), `mine-SHA256SUMS.txt` and a detached GPG
+  signature (`mine-SHA256SUMS.txt.sig`). The live mining page at
+  [vidichain.com/mine](https://vidichain.com/mine) carries the current
+  downloads, checksums and release signing key fingerprint.
+
+## 1. What you need
+
+| item | requirement |
+|---|---|
+| GPU | An NVIDIA GPU (Turing or newer) for the CUDA backend; any Vulkan-capable adapter for the WGSL reference backend — no NVIDIA driver needed for that path |
+| VRAM | 12 GB-class for the reference path; 8 GB and 4 GB cards work with the streaming knobs in §2.4 |
+| Disk | Tens of gigabytes for the pack; an SSD, because the first run reads the whole pack |
+| OS | Windows 10/11 x64; Linux amd64 with glibc >= 2.34 (the deb declares this floor — Ubuntu 22.04 or newer ships it; check yours with `ldd --version`) and `libvulkan1`; an NVIDIA driver is required only when you select the CUDA backend — the driver API is resolved at runtime, so driverless machines run the WGSL path and every non-CUDA face |
+| Network | Outbound access to a node RPC; a pool is optional |
+| Toolchain | Only for the source build: Rust, Python 3, and `nvcc` for the CUDA feature |
+
+### GPU / VRAM matrix
+
+| card class | backend | knob | measured working set |
+|---|---|---|---|
+| 12 GB+ (RTX 3060 12 GB, RTX 4090) | `cuda` or `wgsl` | none | reference path |
+| 8 GB (RTX 3070, 4060 Ti) | `cuda` | `VRAM_LAYER_STREAM=1` | ~2.9 GiB |
+| 4 GB | `cuda` | `VRAM_LAYER_STREAM=1` + `VRAM_LAYER_HOST=pread` | ~2.5 GiB |
+| any Vulkan adapter | `wgsl` | none | reference path, no streaming |
+
+CUDA kernels cover `sm_86` / `sm_89` / `sm_120` (RTX 30 / 40 / 50 series).
+Any other capability fails closed at startup rather than guessing. The WGSL
+backend is the reference implementation and has no streaming — it is the
+12 GB+ path.
+
+## 2. Install the miner
+
+### 2.1 Option A — the release package (recommended)
+
+Download the package, `mine-SHA256SUMS.txt` and `mine-SHA256SUMS.txt.sig`
+from the release page, then verify before installing:
+
+```sh
+sha256sum -c mine-SHA256SUMS.txt        # every file must report OK
+gpg --verify mine-SHA256SUMS.txt.sig mine-SHA256SUMS.txt
+```
+
+- **Windows:** run the MSI (`vidi-mine-0.3.2-x64.msi`). It installs
+  per-machine (administrator approval prompt) to
+  `C:\Program Files\vidi-mine\mine_8b_net.exe`.
+- **Linux:** `sudo dpkg -i vidi-mine_0.3.2-1_amd64.deb`, then
+  `mine_8b_net` is on `PATH`. The package declares its floor
+  (`libc6 >= 2.34`, `libvulkan1`) and the package manager refuses older
+  distributions instead of letting them crash later. The CUDA driver API is
+  resolved at runtime (dlopen), so the binary starts on machines without an
+  NVIDIA driver; only `--backend cuda` needs one, and its absence fails as
+  the typed open_device error instead of a loader failure.
+
+Both packages embed `BUILD-INFO.txt` with the git commit, toolchains and
+backend matrix the binary was built from — compare it with the release
+notes if provenance matters to you.
+
+### 2.2 Option B — build from source
+
+The miner binary is generated, not hand-written. Clone this repository and
+its siblings beside it (`vidi-kernels`, `vidi-node`, and `vidi-sdk` for the
+test suite) so the manifest's path dependencies resolve, then:
+
+```sh
+python tools/gen_mine_8b_net.py
+cargo build --release
+# CUDA performance backend (needs nvcc and a matching host toolchain):
+cargo build --release --features cuda
+```
+
+Never edit `crates/vidi-mine/src/bin/mine_8b_net.rs` by hand: the generator
+assembles it from the frozen judge loop and the network tail, and a
+freshness test turns red when the artifact drifts from the generator.
+
+### 2.3 Verify you got what was signed
+
+A release you cannot check is a release you should not run. The verification
+above is the whole point of the `mine-SHA256SUMS.txt.sig` asset: `sha256sum -c`
+proves transport integrity, `gpg --verify` proves the list is the one that
+was released. The release signing key's public half ships in this
+repository at [`docs/release-key.asc`](release-key.asc) (ed25519,
+fingerprint `1659F64EDC803F84960E191CEE0E807E385F62FD`) and at
+[vidichain.com/release-key.asc](https://www.vidichain.com/release-key.asc);
+import it, confirm the fingerprint against a second channel, and trust the
+signature only on a match.
+
+### 2.4 VRAM knobs
+
+All off by default; `=0` / `=false` disables:
+
+| env | effect |
+|---|---|
+| `VRAM_LAYER_STREAM=1` | streams weights layer-by-layer through pinned host staging — the 8 GB recipe |
+| `VRAM_LAYER_HOST=pread` | 4 GB-card variant of the streaming path |
+| `VRAM_LOGITS_I32=1` | halves the logits workspace |
+
+An explicit `--backend cuda` destroys the WGSL buffer stack at startup
+(~9 GB of buffers the CUDA path never touches); `--backend auto` keeps it
+alive as the fallback. On a tight card, `auto` can hold both stacks — use
+explicit `cuda` once you know the card is CUDA-capable.
+
+## 3. Fetch and verify the weight pack
+
+Weights are never committed to git. They ship as a `vidi-models` dist:
+
+```sh
+vidi-models fetch dir:/path/to/dist-8b-int8 ./pack-8b-int8 --anchor <64-hex>
+vidi-models verify ./pack-8b-int8 --anchor <64-hex>
+```
+
+`fetch` downloads in resumable chunks and then runs the full verify. Fetch
+into a fresh, empty directory: any leftover file that is not listed in the
+incoming `SHA256SUMS` fails the closing verify as `UNLISTED file`.
+
+The **anchor** is the SHA-256 of the `SHA256SUMS` file itself, and it must
+come from a channel other than the download — a release note, the chain's
+`status` answer, another operator's terminal. Without one, `verify` still
+checks every local hash but prints:
+
+```
+UNANCHORED — self-consistent only; <reason>
+```
+
+Read that line. Self-consistent means "the files match the list that
+arrived with them"; only a matching anchor means "this is the release".
+
+Then point the miner at both directories:
+
+| env | points at | the directory must contain |
+|---|---|---|
+| `TN_PACK_DIR` | int8 weight pack | `manifest.json`, `expected/` |
+| `TN_U4DIR` | mining fixtures | `fixtures.json` |
+
+The fixtures directory ships as its own small artifact — `fixtures.json`
+and `prompts.bin` with their own `SHA256SUMS` — published alongside the
+packs at [vidilab.vidichain.com/packs/u4-mining/](https://vidilab.vidichain.com/packs/u4-mining/):
+download the directory, run `sha256sum -c SHA256SUMS` inside it, and set
+`TN_U4DIR` to it. The miner re-derives the per-height inputs from the
+chain at startup; the file must exist for the boot read regardless.
+
+Both have build-time development defaults baked into the binary. Always set
+them explicitly — a release binary run without them looks for a path from
+the machine it was compiled on and exits 1 on the missing manifest.
+
+## 4. Point it at the network
+
+### 4.1 The node RPC
+
+The node's own `--rpc` default is `9211`; this miner's `TN_NODE_RPC` default
+is `9111`. Neither number is wrong, but a cold start that follows both
+defaults will not connect. Set one address on both sides:
+
+```sh
+export TN_NODE_RPC=127.0.0.1:9211      # your own node
+# or the public RPC relay:
+export TN_NODE_RPC=relay.vidichain.com:9211
+```
+
+The mainnet RPC is TLS-only and pinned. Set `TN_NODE_TLS=1` and
+`TN_NODE_PIN` (comma-separated SHA-256 hex fingerprints) together: with
+TLS on and no pin, every certificate is rejected at the handshake and the
+miner just reports the node as unreachable — the pin is what makes the
+dial succeed, on any network. Any other `TN_NODE_TLS` value exits 2 after
+the pack read and GPU init. The public pin value is published in the
+site's mining guide ([vidichain.com/mine](https://vidichain.com/mine),
+section "Mainnet identity"), together with the current entry endpoints; a
+node you run yourself prints its own fingerprint on its startup line.
+
+Template cache and connection reuse: the miner caches the node's template for the current tip height, tip hash and requested seal set, and reuses one node connection per round. It refetches only when the cache key changes, a fetch or transport error clears the cache, or the link reconnects. Measured on the 200 ms latency proxy: 0.1205–0.1478 u/s (v0.3.2) → 0.3391–0.4602 u/s (this build), median 2.6× / peak 3.1×; direct-connection runs measured 0.53–0.57 u/s.
+
+### 4.2 Pool or solo
+
+- **Solo:** leave `TN_POOL_ADDR` unset. Every accepted hit credits the
+  coinbase to your miner key in the node's escrow; it must be sealed or
+  claimed within `ESCROW_WINDOW` (64 blocks) — see
+  [Claiming your reward](#43-claiming-your-reward). The loop is otherwise
+  byte-identical to the pre-pool behavior.
+- **Pool:** set `TN_POOL_ADDR=<host:port>` to a pool endpoint that speaks
+  the miner's pool protocol (the current pool list and each pool's
+  endpoint are on the mining page at
+  [vidichain.com/mine](https://vidichain.com/mine) §05; pools on another
+  protocol, such as stratum, need a different miner — check the pool's own
+  page). Units that clear the pool's share target are reported as shares,
+  and a hit opens a settlement obligation the miner forwards to the pool
+  wallet, one funding payment at a time. Send `TN_POOL_WALLET` — the
+  pool's own settlement wallet, not your miner address — to carry a signed
+  forwarding commitment in the hello; if the pool refuses it, the miner
+  retries without it and stays on solo accounting, loudly. Without
+  `TN_POOL_WALLET` set at all, the hello carries no forwarding commitment
+  and the forwarder stays idle for the session — no funding payment is
+  ever attempted, so nothing strikes; a pool that requires the commitment
+  will reject the hello without it.
+
+Pool accounting lives on [pool-net.vidichain.com](https://pool-net.vidichain.com/).
+
+### 4.3 Claiming your reward
+
+A block's coinbase is paid to the miner key's node escrow, not directly to
+a wallet balance. The escrow entry must be sealed or claimed inside
+`ESCROW_WINDOW` (64 blocks) of the block height; an entry left unclaimed
+past the window is swept to `escrow_burned` and cannot be recovered.
+
+- **Automatic:** the miner auto-seals every `TN_SEAL_TRIGGER` won blocks
+  (default `16`, environment-overridable, floor `1`; one seal covers at
+  most `32` entries and spans at most `64` blocks). A miner that wins 16
+  blocks within the window seals its own escrow automatically.
+- **Warned:** set `TN_AUTO_CLAIM=1` (the default is off — unset changes
+  nothing) and the miner prints the burn deadline at every accepted hit
+  (`M8NET claim-by: this block's escrow entry expires at block height
+  <h+64> ...`) plus the node's outstanding count with its own deadline
+  (`M8NET AUTO_CLAIM: N escrow entries pending; claim-by block <h+64>
+  ...`, one acct-face probe per accepted block). The claim-by line stays
+  silent when `TN_SEAL_TRIGGER` auto-sealing already covers the entry;
+  on a node without the per-entry escrow face the deadline prints as
+  unknown instead of being guessed.
+- **Claimed:** set `TN_AUTO_CLAIM=2` and the miner runs the wallet claim
+  path itself: after every accepted block (and once at startup) the
+  outstanding escrow is read from the node's acct face, partitioned
+  against the tip, checked against the chain's sealed-range wall, and
+  submitted through the node's `{"seal"}` verb — the same free,
+  nonce-less transport `vidi-wallet claim` uses. This supersedes
+  `TN_SEAL_TRIGGER` (the template-ride path is disarmed in this mode:
+  two active seal paths over overlapping ranges are a DoubleSeal
+  hazard). Any probe or submit miss degrades to the next block; mining
+  is never disturbed. An entry the sealed wall already covers is refused
+  loudly, never re-sealed.
+- **Manual:** a miner that runs none of the above and does not reach
+  `TN_SEAL_TRIGGER` within the window must claim manually:
+
+  ```
+  vidi-wallet claim <key-file> <node>
+  ```
+
+  `claim` is free (seals carry no fee and spend no nonce) and needs a
+  node with the claim transport (node v0.4.0+). Set
+  `TN_WALLET_CLAIM_DRY=1` for a dry run that prints every seal face and
+  submits nothing. A cron job running `vidi-wallet claim` every 20
+  minutes is sufficient for low-hashrate miners — a ready-made
+  `crontab` template (mainnet TLS pin and relay variants included)
+  ships as `docs/claim-crontab.txt`.
+- **Solo / pool:** on the chain the coinbase is paid to the miner key and
+  the escrow belongs to that key. Third-party pools follow their own
+  escrow and claim rules (untested here).
+
+## 5. Run it
+
+The full operator table is in the README (`Running reference`). The
+minimum set:
+
+```sh
+# Linux / macOS shell
+export TN_PACK_DIR=/data/vidi/pack-8b-int8
+export TN_U4DIR=/data/vidi/u4-mining
+export TN_NODE_RPC=relay.vidichain.com:9211
+export TN_NODE_TLS=1
+export TN_NODE_PIN=7160bc1e0de91079
+# pool mode: also export TN_POOL_ADDR and TN_POOL_WALLET from your pool's page
+./mine_8b_net --backend cuda
+```
+
+```powershell
+# Windows PowerShell
+$env:TN_PACK_DIR = "D:\vidi\pack-8b-int8"
+$env:TN_U4DIR    = "D:\vidi\u4-mining"
+$env:TN_NODE_RPC = "relay.vidichain.com:9211"
+$env:TN_NODE_TLS = "1"
+$env:TN_NODE_PIN = "7160bc1e0de91079"
+# pool mode: also set $env:TN_POOL_ADDR and $env:TN_POOL_WALLET from your pool's page
+& "C:\Program Files\vidi-mine\mine_8b_net.exe" --backend cuda
+```
+
+What a healthy start prints:
+
+```
+M8NET running
+pack digest: <sha256>
+M8NET miner=<hex>(v1:<hex>) node=<host:port> host=<name>
+M8NET backend=Cuda
+```
+
+- The **first run is I/O-bound**, not GPU-bound: the pack is read tensor by
+  tensor. Keep it on an SSD; later runs benefit from the page cache.
+- Between hits the miner answers the node's verify RPC
+  (`TN_MINER_RPC`, default `127.0.0.1:9121`) with signed recompute verdicts,
+  so one GPU context serves both mining and verification. The face
+  authenticates callers with a shared token (`TN_VERIFY_TOKEN`, hex, at
+  least 32 hex chars): a configured face refuses every request that does
+  not carry the matching top-level `auth` field. The binary refuses to
+  start when `TN_MINER_RPC` binds a non-loopback address without a token —
+  an unauthenticated exposed listener lets anyone queue recompute jobs and
+  obtain signed verdicts. Set the same `TN_VERIFY_TOKEN` on the ordering
+  node that consults this face; keep the value out of command lines.
+- `M8NET alive tip=<h> hits=<n>` prints every `M8NET_ALIVE_SECS` (default
+  300) at the loop top and inside verification drains, so log mtime can be
+  trusted as liveness.
+- A hit looks like `M8NET HIT h=<height> nonce=<n> unit_ms=<ms> hash=...`.
+  The node then recomputes the forward pass bit-for-bit before accepting
+  the block — submit-confirm, not a spot check.
+
+Unit timing depends on the card, backend and streaming state. Early 4090
+testnet numbers were a few seconds per unit; do not plan rewards around
+anyone's benchmark, including this one.
+
+## 6. Your key is your wallet
+
+`TN_KEY` names the miner key file (`miner.key` by default, in the working
+directory). It is a 4896-byte ML-DSA-87 secret, generated on first run with
+OS entropy and ACL-hardened at birth. It is the key the coinbase pays.
+
+- Back it up before the first coin exists. A lost key means lost coinbase —
+  there is no recovery path.
+- `mine_8b_net --print-pk` prints the public key and the address and exits.
+  It reads an existing key file — a fresh machine has none until the first
+  full boot generates one (that needs the pack and a GPU),
+  so before that it exits 4 naming the missing file.
+- Never commit it, never paste it anywhere, never send it to anyone. The
+  project will never ask for it. `*.key` is git-ignored, but git is not a
+  backup.
+
+## 6.5 Forward verification and chain stalls
+
+The pool counts a forward as paid only when the chain index shows the
+transfer inside a block. While the chain is stalled no such block exists,
+so forward reports stay `unverified` and the miner parks them: it does not
+strike the account, does not re-send a second forward for the same round,
+and each parked transfer resolves on the first block after the chain moves.
+A transfer that has landed but is not yet indexed prints the same line with
+`benign in-flight` and re-checks on the next sweep. Five consecutive
+refusals stop the forwarder for the session; a fresh pool session re-arms it.
+
+## 7. Stop it properly
+
+Touch the stop sentinel and let the current unit finish:
+
+```sh
+touch "$TN_STOP_FILE"
+```
+
+The miner checks the sentinel at the loop top and at every queued-job
+boundary (verify and spotcheck drains re-probe, so a busy queue cannot hide
+a stop request), then exits 0. Never hard-kill a GPU process: wait for the
+exit and confirm GPU memory has been released before starting anything
+else on the card.
+
+## 8. When it does not work
+
+Exit codes are the fastest diagnosis:
+
+| code | meaning |
+|---|---|
+| `0` | clean exit (stop sentinel honored) |
+| `1` | typed local refusal |
+| `2` | bad argument or TLS config — judged after the pack read and GPU init (seconds, not milliseconds) |
+| `3` | CUDA KAT / load failure (explicit `cuda` never falls back), or pack digest mismatch (V3) |
+| `4` | key / ACL problem |
+| `5`–`7` | encode / wire-face / seal-build failure |
+| `8` | wedge watchdog fired: main-thread heartbeat silent past `M8NET_WATCHDOG_SECS` (default 660) |
+| `9` | seal workset invariant violation during the in-round seal trigger (stale or corrupt seal memory) |
+
+| symptom | likely cause | fix |
+|---|---|---|
+| `mine_8b: input read: ... manifest.json` | `TN_PACK_DIR` unset or wrong | set it to the pack root |
+| `mine_8b: u4 fixtures: ... fixtures.json` | `TN_U4DIR` unset or wrong | set it to the fixtures directory |
+| `CUDA startup KAT failed` | driver/toolkit mismatch, or a capability outside sm_86/89/120 | `--backend wgsl`, or fix the driver |
+| CUDA out of memory | card below the tier | `VRAM_LAYER_STREAM=1`, then `VRAM_LAYER_HOST=pread` |
+| connect refused / timeout at startup | node RPC default mismatch | set `TN_NODE_RPC` explicitly |
+| `node unreachable, retrying in 3s` forever | node down, or a TLS-only node dialed with `TN_NODE_TLS` unset, or TLS on with the pin missing or wrong | set `TN_NODE_TLS=1` and `TN_NODE_PIN` together (public values on vidichain.com/mine); the miner retries by design — fix the env, then stop and restart |
+| process exits 4 on first run | key file ACL / permissions, or `--print-pk` on a machine with no key yet | run with a writable working directory; never copy a key across users; the key is born at the first full boot |
+| installer refused by dpkg (dependency error) | glibc < 2.34 (Linux) | upgrade the distribution or build from source |
+| cuda backend exits 3 naming the driver | no NVIDIA driver installed | install a driver, or run the WGSL backend (`--backend auto` falls back on its own) |
+| pack verify fails `UNLISTED file` | stale files in the target directory | fetch into a fresh, empty directory |
+| `UNANCHORED` from verify | no external anchor supplied | get the anchor from the release note or chain status |
+
+## 9. What you are mining for
+
+- Block time: 60 s nominal, difficulty retargeted by the chain.
+- Reward: 50 VIDI per block, flat for the first 90 days, then 50 → 5 over
+  about 13 years, then a permanent 5 VIDI tail.
+- Split: **70% miner / 30% staker / 0% developer, permanently**; fees are
+  burned.
+- Zero premine, no sale, no airdrop. The first block's coinbase pays a
+  miner.
+
+## 10. Safety
+
+- There is no sale and no airdrop. Anyone offering VIDI for money before an
+  exchange listing is not us.
+- Nobody from the project will ever ask for your seed, your key file or a
+  payment.
+- Verify before you run: `sha256sum -c` and `gpg --verify` on the release,
+  `vidi-models verify --anchor` on the pack, and compare against
+  [vidichain.com/mine](https://vidichain.com/mine).
+
+## 11. Where to look
+
+| what | where |
+|---|---|
+| miner source and operator reference | [github.com/vidichain/vidi-mine](https://github.com/vidichain/vidi-mine) |
+| kernels and conformance vectors | [github.com/vidichain/vidi-kernels](https://github.com/vidichain/vidi-kernels) |
+| node and chain rules | [github.com/vidichain/vidi-node](https://github.com/vidichain/vidi-node) |
+| pack distribution and hashing tool | [github.com/vidichain/vidi-models](https://github.com/vidichain/vidi-models) |
+| quick start, downloads and checksums | [vidichain.com/mine](https://vidichain.com/mine) |
+| explorer | [network.vidichain.com](https://network.vidichain.com/) |
+| pool accounting | [pool-net.vidichain.com](https://pool-net.vidichain.com/) |
+VIDI_MINING_GUIDE_EOF_V1
+}
+
+# cmd_chain_guide JSONFLAG [stage] [--platform P] [--gpu G]
+cmd_chain_guide() {
+  local json="$1"; shift
+  local stage="overview" platform="auto" gpu="auto" stage_set=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --platform) [ $# -ge 2 ] || die "guide: --platform needs a value"; platform="$2"; shift 2 ;;
+      --gpu)      [ $# -ge 2 ] || die "guide: --gpu needs a value"; gpu="$2"; shift 2 ;;
+      -*) die "guide: unknown argument: $1 (stage + --platform/--gpu)" ;;
+      *) [ -z "$stage_set" ] || die "guide: only one stage argument expected"
+         stage="$1"; stage_set=1; shift ;;
+    esac
+  done
+  need py
+  local got graw
+  got="$(mining_guide_text | sha256sum | cut -c1-16)"
+  [ "$got" = "$MINING_GUIDE_SHA16" ] \
+    || die "guide: canonical digest ${got:-none} does not match the pin $MINING_GUIDE_SHA16 — refusing (fail-closed)"
+  # the X sentinel survives command substitution stripping trailing newlines
+  graw="$(mining_guide_text; printf 'X')"
+  graw="${graw%X}"
+  VIDI_G_STAGE="$stage" VIDI_G_PLATFORM="$platform" VIDI_G_GPU="$gpu" \
+  VIDI_G_JSON="$json" VIDI_G_SHA16="$MINING_GUIDE_SHA16" VIDI_G_TEXT="$graw" py <<'PY'
+import json, os, sys
+stage, platform, gpu = os.environ["VIDI_G_STAGE"], os.environ["VIDI_G_PLATFORM"], os.environ["VIDI_G_GPU"]
+as_json, pin = os.environ["VIDI_G_JSON"] == "1", os.environ["VIDI_G_SHA16"]
+CANONICAL = os.environ["VIDI_G_TEXT"]
+
+AUTO_HINT = "platform/gpu not specified - showing the platform-independent overview; pass platform (windows|linux|wsl) and gpu (nvidia|cpu) to pull a full stage slice.\n\n"
+P1_CPU = "VIDI mining has no CPU path: the canonical guide lists a GPU as a required item (Turing-or-newer NVIDIA for the CUDA backend, or any Vulkan-capable adapter for the WGSL reference backend). A CPU-only machine cannot mine, and no CPU tuning is documented here (untested - not written down, per the guide's own discipline). You can still read the chain through this CLI's other read-only faces; official faces: https://vidichain.com/mine and section 11 (Where to look) of the guide.\n"
+P2_WSL = "The canonical mining guide has no WSL-specific path (untested there - not documented here). Use the windows or linux platform for the closest documented faces, or check https://vidichain.com/mine and section 11 (Where to look) of the guide.\n"
+STAGES = ["overview", "prereq", "install", "configure", "start", "troubleshoot"]
+PREFIXES = {
+    "overview":     ["## 0. ", "## 1. ", "## 9. ", "## 10. ", "## 11. "],
+    "prereq":       ["## 0. ", "## 1. "],
+    "install":      ["### 2.1 ", "### 2.3 ", "### 2.4 ", "## 3. "],
+    "configure":    ["### 4.1 ", "### 4.2 ", "### 4.3 ", "## 6. "],
+    "start":        ["## 5. ", "## 6.5 ", "## 7. "],
+    "troubleshoot": ["## 8. "],
+}
+CAP = 16384
+
+def err(m):
+    sys.stderr.write("vidi: chain guide: %s\n" % m); sys.exit(1)
+
+def scan_sections(text):
+    lines = text.splitlines(True)
+    raw, fence = [], False
+    for i, line in enumerate(lines):
+        t = line.rstrip()
+        if t.strip().startswith("```"):
+            fence = not fence; continue
+        if fence: continue
+        h = t.strip()
+        if not h.startswith("#"): continue
+        level = len(h) - len(h.lstrip("#"))
+        if not h[level:].startswith(" "): continue
+        raw.append((level, h, i))
+    secs = []
+    for i, (lvl, head, start) in enumerate(raw):
+        end = len(lines)
+        for l2, _h2, s2 in raw[i + 1:]:
+            if l2 <= lvl: end = s2; break
+        secs.append((lvl, head, start, end))
+    return secs, lines
+
+def slice_by(prefixes):
+    secs, lines = scan_sections(CANONICAL)
+    parts = []
+    for p in prefixes:
+        hit = next((s for s in secs if s[1].startswith(p)), None)
+        if hit is None: err("canonical anchor missing: %s" % p)
+        parts.append("".join(lines[hit[2]:hit[3]]))
+    return "".join(parts)
+
+if stage != "all" and stage not in STAGES:
+    err("unknown stage \"%s\" (expected one of %s|all)" % (stage, "|".join(STAGES)))
+if platform not in ("windows", "linux", "wsl", "auto"):
+    err("unknown platform \"%s\" (expected windows|linux|wsl|auto)" % platform)
+if gpu not in ("nvidia", "cpu", "auto"):
+    err("unknown gpu \"%s\" (expected nvidia|cpu|auto)" % gpu)
+
+if stage == "all":
+    rows = []
+    for s in STAGES:
+        try: body = slice_by(PREFIXES[s])
+        except SystemExit: body = ""
+        rows.append("- %s: platform windows|linux gpu nvidia = %d B; other matrix cells are fixed degradation copies" % (s, len(body.encode("utf-8"))))
+    err("stage=all is not served in v1 - pull stages individually. Segment inventory (canonical slices, windows/nvidia):\n%s\npull stages individually." % "\n".join(rows))
+
+if stage not in ("install", "configure", "start"):
+    body = slice_by(PREFIXES[stage])
+elif platform == "auto" or gpu == "auto":
+    body = AUTO_HINT + slice_by(PREFIXES["overview"])
+elif platform == "wsl":
+    body = P2_WSL
+elif gpu == "cpu":
+    body = P1_CPU
+else:
+    body = slice_by(PREFIXES[stage])
+
+n = len(body.encode("utf-8"))
+if n > CAP:
+    err("segment exceeds %d B cap: %s/%s/%s=%d (refused, never truncated)" % (CAP, stage, platform, gpu, n))
+
+if as_json:
+    print(json.dumps({"stage": stage, "platform": platform, "gpu": gpu,
+                      "canonical_sha16": pin, "bytes": n, "body": body}))
+else:
+    sys.stdout.write(body)
+    if not body.endswith("\n"): sys.stdout.write("\n")
 PY
+}
+
+# cmd_chain — argument face: [--json] <face> [face args]
+cmd_chain() {
+  local json=0 rest=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=1; shift ;;
+      *) rest+=("$1"); shift ;;
+    esac
+  done
+  local face="${rest[0]:-}"
+  [ -n "$face" ] || { usage >&2; die "chain: missing face (one of: $CHAIN_FACES)"; }
+  case " $CHAIN_FACES " in
+    *" $face "*) ;;
+    *) die "chain: unknown face: $face (one of: $CHAIN_FACES)" ;;
+  esac
+  if [ "$face" = "guide" ]; then
+    cmd_chain_guide "$json" "${rest[@]:1}"
+  else
+    [ ${#rest[@]} -eq 1 ] || die "chain $face: takes no arguments (see --help)"
+    chain_query "$face" "$json"
+  fi
 }
 
 # ================================================================= status ===
@@ -952,7 +1709,7 @@ cmd_uninstall() {
 
 # ================================================================ upgrade ===
 # upgrade [--check] [--rollback COMPONENT] [--resume] [COMPONENT...]
-# Components: cli | mine | wallet | pack | mcp (none = all). --check only
+# Components: cli | mine | wallet | pack (none = all). --check only
 # reports. Every update rides the SAME pinned release faces as bootstrap/
 # install (SHA256SUMS fail-closed; a tampered artifact refuses the update)
 # and swaps atomically with a .bak of the previous binary (--rollback).
@@ -964,13 +1721,14 @@ cmd_upgrade() {
       --check) check=1; shift ;;
       --rollback) rollback="$2"; shift 2 ;;
       --resume) resume=1; shift ;;
-      cli|mine|wallet|pack|mcp) comps+=("$1"); shift ;;
+      cli|mine|wallet|pack) comps+=("$1"); shift ;;
+      mcp) die "upgrade: the mcp component is retired — the chain faces are built into vidi now" ;;
       *) die "upgrade: unknown argument/component: $1 (see --help)" ;;
     esac
   done
-  [ ${#comps[@]} -gt 0 ] || comps=(cli mine wallet pack mcp)
+  [ ${#comps[@]} -gt 0 ] || comps=(cli mine wallet pack)
   if [ -n "$rollback" ]; then
-    case " ${comps[*]} " in *" cli "*) ;; *) comps=(cli mine wallet pack mcp) ;; esac
+    case " ${comps[*]} " in *" cli "*) ;; *) comps=(cli mine wallet pack) ;; esac
     cmd_upgrade_rollback "$rollback"; return
   fi
   local c
@@ -980,7 +1738,6 @@ cmd_upgrade() {
       mine)   upgrade_mine "$check" "$resume" ;;
       wallet) upgrade_wallet "$check" ;;
       pack)   upgrade_pack "$check" ;;
-      mcp)    upgrade_mcp "$check" ;;
     esac
   done
 }
@@ -1103,15 +1860,6 @@ upgrade_pack() {
   fi
 }
 
-upgrade_mcp() {
-  local check="$1"
-  local mcp="${VIDI_CLI_MCP_BIN:-$(command -v vidi-mcp || true)}"
-  if [ -z "$mcp" ]; then
-    say "upgrade mcp: not provisioned (set VIDI_CLI_MCP_BIN) — skipped"; return
-  fi
-  say "upgrade mcp: managed externally ($mcp) — no pinned release channel; skipped"
-}
-
 cmd_upgrade_rollback() {
   local comp="$1"
   case "$comp" in
@@ -1202,19 +1950,17 @@ cmd_mine_start() {
 }
 
 # ==================================================== chain overview =======
-# chain (no tool) — the chain-condition overview: one screen aggregating
-# the six read-only faces, then a pointer to the detail verbs.
+# chain (no face) — the chain-condition overview: one screen aggregating the
+# six read-only faces, then a pointer to the detail verbs. A face that fails
+# prints its refusal indented and the overview continues; the detail verbs
+# are the fail-closed judges.
 cmd_chain_overview() {
-  need py
-  local mcp="${VIDI_CLI_MCP_BIN:-$(command -v vidi-mcp || true)}"
-  [ -n "$mcp" ] || die "vidi-mcp binary not found (set VIDI_CLI_MCP_BIN or add vidi-mcp to PATH)"
-  say "chain overview (detail: vidi chain <tool>)"
-  local t
-  for t in chain_tip miner_count supply_snapshot verify_committee escrow_summary chain_activity; do
-    local out
-    out="$(cmd_chain "$t" 2>&1 | head -3)" || true
-    say "[$t]"
-    printf '%s\n' "$out" | sed 's/^/  /'
+  say "chain overview (detail: vidi chain <face>)"
+  local f out
+  for f in tip status miners stats escrow verify; do
+    say "[$f]"
+    out="$(chain_query "$f" 0 2>&1 || true)"
+    printf '%s\n' "$out" | head -4 | sed 's/^/  /'
   done
 }
 
